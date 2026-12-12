@@ -1,8 +1,10 @@
 """Offline BeachWatch presentation demo. Run with Python 3 and Tkinter."""
 
 import argparse
+import queue
 import re
 import sqlite3
+import threading
 import tkinter as tk
 from dataclasses import dataclass
 from datetime import datetime
@@ -10,6 +12,7 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 
 from auth_manager import AuthenticationError, MyCSULBAuth
+from notifications import NotificationDispatcher, alert_from_section
 
 
 @dataclass(frozen=True)
@@ -151,6 +154,16 @@ class Monitor:
         self.active = False
 
 
+def local_time_text(value):
+    """Show a Supabase UTC timestamp in this computer's local time (Sena Matsuzoe)."""
+    if not value:
+        return ""
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone().strftime("%b %d, %I:%M:%S %p")
+    except ValueError:
+        return str(value)[:19].replace("T", " ")
+
+
 def display_time(value):
     return datetime.fromisoformat(value).strftime("%b %d, %I:%M:%S %p")
 
@@ -221,6 +234,10 @@ class BeachWatch:
         self.notify_email = self.preferences["notify_email"]
         self.selected = None
         self.popups = []
+        # UC5 (Sena Matsuzoe): desktop + email alert channels and their results.
+        self.notifier = NotificationDispatcher()
+        self.delivery_results = queue.Queue()
+        self.test_alerts = []
         root.title("BeachWatch")
         root.geometry("970x680")
         root.minsize(780, 590)
@@ -369,11 +386,12 @@ class BeachWatch:
         )
         self.interval_spinbox.grid(row=1, column=1, sticky="w", padx=4)
         self.notify_app_check = ttk.Checkbutton(
-            prefs, text="In-app notifications", variable=self.notify_app_var
+            prefs, text="Desktop notifications (Windows toast + in-app popup)",
+            variable=self.notify_app_var
         )
         self.notify_app_check.grid(row=2, column=0, sticky="w", padx=4)
         self.notify_email_check = ttk.Checkbutton(
-            prefs, text="Email notification preference (delivery not implemented)",
+            prefs, text="Email notifications (sent to your account email)",
             variable=self.notify_email_var
         )
         self.notify_email_check.grid(row=3, column=0, sticky="w", padx=4)
@@ -386,13 +404,22 @@ class BeachWatch:
         self.expire.pack(anchor="w", pady=(4, 12))
         self.checks = self.table(health, ("When", "Section", "Result"), (160, 185, 355))
 
-        alerts = self.tab("Notifications", "Desktop alert deliveries")
-        self.deliveries = self.table(alerts, ("When", "Section", "Change", "Delivery"), (170, 205, 180, 110))
+        alerts = self.tab("Notifications", "Alert deliveries (desktop + email)")
+        alert_actions = ttk.Frame(alerts)
+        alert_actions.pack(fill="x", pady=(0, 8))
+        ttk.Button(
+            alert_actions, text="Send test alert for selected watched section",
+            command=self.send_test_alert,
+        ).pack(side="left")
+        self.channel_label = ttk.Label(alert_actions, text="")
+        self.channel_label.pack(side="left", padx=12)
+        self.deliveries = self.table(alerts, ("When", "Section", "Change", "Delivery"), (170, 205, 180, 260))
         self.cloud_notifications = self.table(alerts, ("Saved at", "Notification", "Message"), (170, 250, 350))
         ttk.Label(alerts, text="Account notification history (synced from Supabase)",
                   padding=(0, 10, 0, 4)).pack(anchor="w")
         self.search()
         self.refresh()
+        self.root.after(400, self.poll_deliveries)
         interval_ms = int(self.preferences.get("check_interval_seconds", 30)) * 1000
         self.root.after(max(1000, interval_ms), self.tick)
 
@@ -516,7 +543,7 @@ class BeachWatch:
                 except Exception as error:
                     messagebox.showerror(
                         "Could not save watchlist",
-                        f"BeachWatch could not save this section to Supabase.\\n\\n{error}",
+                        f"BeachWatch could not save this section to Supabase.\n\n{error}",
                         parent=self.root,
                     )
                     return
@@ -534,7 +561,7 @@ class BeachWatch:
                 except Exception as error:
                     messagebox.showerror(
                         "Could not remove watchlist entry",
-                        f"BeachWatch could not remove this section from Supabase.\\n\\n{error}",
+                        f"BeachWatch could not remove this section from Supabase.\n\n{error}",
                         parent=self.root,
                     )
                     return
@@ -782,7 +809,7 @@ class BeachWatch:
 
     def show_alert(self, section, before, after):
         popup = tk.Toplevel(self.root)
-        popup.title("BeachWatch · Simulated desktop alert")
+        popup.title("BeachWatch · Desktop alert")
         popup.transient(self.root)
         popup.attributes("-topmost", True)
         ttk.Label(popup, text=SECTIONS[section].name, style="Title.TLabel", padding=(16, 14, 16, 4)).pack()
@@ -792,21 +819,92 @@ class BeachWatch:
         self.popups = [item for item in self.popups if item.winfo_exists()]
         self.popups.append(popup)
 
-    def refresh(self):
-        for event_id, section, before, after in self.monitor.pending():
+    # ---- UC5 Multi-Platform Notifications (Sena Matsuzoe) -------------------
+    def _account_email(self):
+        return (self.auth.user or {}).get("email", "") if self.auth else ""
+
+    def deliver_alert(self, section_key, before, after, event_id=None, test=False):
+        """Send one alert on a worker thread so SMTP never freezes the window."""
+        section = SECTIONS[section_key]
+        alert = alert_from_section(section, before, after)
+        desktop_enabled = self.notify_in_app
+        email_enabled = self.notify_email
+        account_email = self._account_email()
+
+        def work():
+            report = self.notifier.dispatch(
+                alert, desktop_enabled=desktop_enabled, email_enabled=email_enabled,
+                account_email=account_email, force=test,
+            )
+            sync_error = None
+            if self.auth and not report.skipped_duplicate:
+                try:
+                    self.auth.add_availability_notification(
+                        section, before, after, delivery=report.summary(),
+                        title_prefix="[Test] " if test else "",
+                    )
+                except Exception as error:  # recorded, shown in the dashboard
+                    sync_error = str(error)
+            self.delivery_results.put((event_id, section_key, alert, report, sync_error, test))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _drain_delivery_results(self):
+        """Apply finished deliveries on the Tk thread."""
+        changed = False
+        while True:
             try:
-                if self.auth:
-                    self.auth.add_availability_notification(SECTIONS[section], before, after)
-                if self.notify_in_app:
-                    self.show_alert(section, before, after)
-            except Exception as error:
-                self.monitor.mark_delivery(event_id, "Failed")
-                self.notice.config(text=f"Notification sync failed: {error}")
-            except tk.TclError:
-                self.monitor.mark_delivery(event_id, "Failed")
-            else:
-                self.monitor.mark_delivery(event_id, "Stored")
-                self.notice.config(text=f"{SECTIONS[section].name} changed from {before} to {after}.")
+                event_id, key, alert, report, sync_error, test = self.delivery_results.get_nowait()
+            except queue.Empty:
+                break
+            changed = True
+            state = report.summary() + (" · Supabase save failed" if sync_error else
+                                        (" · Saved" if self.auth and not report.skipped_duplicate else ""))
+            if event_id is not None:
+                self.monitor.mark_delivery(event_id, state)
+            if test:
+                self.test_alerts.insert(0, (alert, state))
+            if self.notify_in_app and any(r.channel == "Desktop" for r in report.results):
+                try:
+                    self.show_alert(key, alert.before, alert.after)
+                except tk.TclError:
+                    pass
+            failures = "; ".join(f"{r.channel}: {r.detail}" for r in report.failures)
+            if sync_error:
+                failures = (failures + "; " if failures else "") + f"Supabase: {sync_error}"
+            prefix = "Test alert" if test else f"{SECTIONS[key].name} changed {alert.before} → {alert.after}"
+            self.notice.config(text=f"{prefix}: {report.summary()}" + (f" ({failures})" if failures else ""))
+        return changed
+
+    def poll_deliveries(self):
+        if self._drain_delivery_results():
+            self.refresh()
+        self.root.after(400, self.poll_deliveries)
+
+    def send_test_alert(self):
+        """Run the full alert pipeline for one watched section (UC5 demo/test)."""
+        watched = [key for key in self.monitor.watched() if key in SECTIONS]
+        if not watched:
+            self.notice.config(text="Add a section to your watchlist before sending a test alert.")
+            return
+        if not (self.notify_in_app or self.notify_email):
+            self.notice.config(text="Enable desktop or email notifications in System Health first.")
+            return
+        selected = self.watch.selection()
+        key = selected[0] if selected and selected[0] in SECTIONS else watched[0]
+        before = self.status(key)
+        after = "Closed" if before.lower().startswith("open") else "Open"
+        self.notice.config(text=f"Sending test alert for {SECTIONS[key].name}…")
+        self.deliver_alert(key, before, after, test=True)
+
+    def refresh(self):
+        self._drain_delivery_results()
+        for event_id, section, before, after in self.monitor.pending():
+            if section not in SECTIONS:
+                self.monitor.mark_delivery(event_id, "Failed · section not in catalog")
+                continue
+            self.monitor.mark_delivery(event_id, "Sending…")
+            self.deliver_alert(section, before, after, event_id=event_id)
 
         connected = self.mycsulb_auth.is_connected()
         if connected:
@@ -833,11 +931,21 @@ class BeachWatch:
         self.fill(self.history, ((str(key), (display_time(at), SECTIONS[section].name, before, after))
                   for key, section, at, before, after in history
                   if filter_name in ("All sections", SECTIONS[section].name)))
-        self.fill(self.deliveries, ((str(key), (display_time(at), SECTIONS[section].name, f"{before} → {after}", state))
-                  for key, section, at, before, after, state in db.execute("""
-                      select history.id, section, at, before, after, status from history
-                      join deliveries on history_id = history.id order by history.id desc
-                  """)))
+        delivery_rows = [
+            (f"test-{index}", (alert.detected_at.strftime("%b %d, %I:%M:%S %p"),
+                               f"[Test] {alert.course} · Section {alert.section_number}",
+                               f"{alert.before} → {alert.after}", state))
+            for index, (alert, state) in enumerate(self.test_alerts)
+        ]
+        delivery_rows += [
+            (str(key), (display_time(at), SECTIONS[section].name if section in SECTIONS else section,
+                        f"{before} → {after}", state))
+            for key, section, at, before, after, state in db.execute("""
+                select history.id, section, at, before, after, status from history
+                join deliveries on history_id = history.id order by history.id desc
+            """)
+        ]
+        self.fill(self.deliveries, delivery_rows)
 
         checks = db.execute("select id, section, at, status, error from checks order by id desc limit 25").fetchall()
         latest_success = db.execute("select at from checks where error is null order by id desc limit 1").fetchone()
@@ -845,7 +953,11 @@ class BeachWatch:
         failures = db.execute("select count(*) from checks where error is not null").fetchone()[0]
         self.health.config(text=f"Monitoring · {running}     |     Local database · Available     |     Watching · {len(watched)}\n"
                                 f"Last success · {display_time(latest_success[0]) if latest_success else 'None yet'}\n"
-                                f"Last failure · {display_time(latest_failure[0]) if latest_failure else 'None yet'}     |     Failed checks · {failures}")
+                                f"Last failure · {display_time(latest_failure[0]) if latest_failure else 'None yet'}     |     Failed checks · {failures}\n"
+                                + self.notification_health_text())
+        self.channel_label.config(text=self.notifier.channel_status(
+            desktop_enabled=self.notify_in_app, email_enabled=self.notify_email,
+            account_email=self._account_email()))
         self.fill(self.checks, ((str(key), (display_time(at), SECTIONS[section].name, error or status))
                   for key, section, at, status, error in checks))
 
@@ -856,7 +968,7 @@ class BeachWatch:
                     self.cloud_notifications,
                     (
                         (str(row["id"]), (
-                            (row.get("created_at") or "")[:19].replace("T", " "),
+                            local_time_text(row.get("created_at")),
                             row.get("title") or "BeachWatch notification",
                             row.get("message") or "",
                         ))
@@ -867,6 +979,19 @@ class BeachWatch:
                 self.fill(self.cloud_notifications, [
                     ("sync-error", ("Unavailable", "Could not load Supabase history", str(error)))
                 ])
+
+    def notification_health_text(self):
+        """UC16 notification health lines (Sena Matsuzoe)."""
+        status = self.notifier.channel_status(
+            desktop_enabled=self.notify_in_app, email_enabled=self.notify_email,
+            account_email=self._account_email())
+        ok = self.notifier.last_success
+        bad = self.notifier.last_failure
+        ok_text = f"{ok[0].strftime('%b %d, %I:%M:%S %p')} ({ok[1]})" if ok else "None yet"
+        bad_text = (f"{bad[0].strftime('%b %d, %I:%M:%S %p')} ({bad[1]})" if bad else "None")
+        return (f"{status}\n"
+                f"Last alert delivered · {ok_text}\n"
+                f"Last alert failure · {bad_text}     |     Failed deliveries · {self.notifier.failure_count}")
 
     def reset(self):
         if messagebox.askyesno("Reset demo", "Clear this local demo's watchlist, history, and alerts?", parent=self.root):

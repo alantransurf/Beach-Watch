@@ -357,10 +357,19 @@ class SupabaseAccount:
             )
         return saved
 
-    def add_availability_notification(self, section, before: str, after: str) -> None:
-        """Persist an availability-change event for the signed-in user."""
+    def add_availability_notification(self, section, before: str, after: str,
+                                      delivery: str = "", title_prefix: str = "") -> None:
+        """Persist an availability-change alert and its delivery result (UC5).
+
+        Sena Matsuzoe: the previous version called a removed helper
+        (_ensure_demo_section), so every notification save failed. It now uses
+        the real Spring 2027 catalog row and also stores the channel results.
+        """
         token = self._access_token()
-        section_id = self._ensure_demo_section(section)
+        section_id = self._resolve_catalog_section_id(section)
+        message = f"Availability changed from {before} to {after}."
+        if delivery:
+            message += f" Delivery: {delivery}."
         self._request(
             "POST", "/rest/v1/notifications",
             token=token,
@@ -368,8 +377,8 @@ class SupabaseAccount:
                 "user_id": self.user["id"],
                 "course_section_id": section_id,
                 "notification_type": "availability",
-                "title": f"{section.name} availability changed",
-                "message": f"Availability changed from {before} to {after}.",
+                "title": f"{title_prefix}{section.name} availability changed",
+                "message": message,
             },
             extra_headers={"Prefer": "return=minimal"},
         )
@@ -379,7 +388,7 @@ class SupabaseAccount:
         return self._request(
             "GET", "/rest/v1/notifications?user_id=eq." + user_id +
             "&select=id,title,message,notification_type,created_at,read_at,"
-            "course_sections(class_nbr,section_nbr,term)"
+            "course_sections(subject,catalog_nbr,class_nbr,section_nbr)"
             "&order=created_at.desc&limit=" + str(max(1, min(250, int(limit)))),
             token=self._access_token(),
         )
