@@ -1,12 +1,15 @@
 """Offline BeachWatch presentation demo. Run with Python 3 and Tkinter."""
 
 import argparse
+import re
 import sqlite3
 import tkinter as tk
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from tkinter import messagebox, ttk
+
+from auth_manager import AuthenticationError, MyCSULBAuth
 
 
 @dataclass(frozen=True)
@@ -17,6 +20,16 @@ class Section:
     class_number: str
     meeting: str
     initial_status: str
+    professor: str = ""
+    days: str = ""
+    time_display: str = ""
+    units: str = ""
+    instruction_type: str = ""
+    session_type: str = ""
+    location: str = ""
+    comments: str = ""
+    session: str = ""
+    database_id: int | None = None
 
     @property
     def name(self):
@@ -73,6 +86,14 @@ class Monitor:
     def unwatch(self, section_id):
         with self.db:
             self.db.execute("delete from watchlist where section = ?", (section_id,))
+
+    def replace_watchlist(self, section_ids):
+        with self.db:
+            self.db.execute("delete from watchlist")
+            self.db.executemany(
+                "insert or ignore into watchlist (section) values (?)",
+                [(section_id,) for section_id in section_ids],
+            )
 
     def watched(self):
         return [row[0] for row in self.db.execute("select section from watchlist order by section")]
@@ -135,13 +156,72 @@ def display_time(value):
 
 
 class BeachWatch:
-    def __init__(self, root, monitor, provider):
+    def __init__(self, root, monitor, provider, auth=None, account_root=None, preferences=None):
         self.root = root
         self.monitor = monitor
         self.provider = provider
+        self.auth = auth
+        self.account_root = account_root
+        # Keep one UC1 browser owner alive for as long as the dashboard is open.
+        self.mycsulb_auth = MyCSULBAuth()
+        self.mycsulb_login_pending = False
+        self.catalog_error = None
+        if self.auth:
+            try:
+                catalog_rows = self.auth.get_course_catalog(semester_id=1)
+                loaded_sections = {}
+                for row in catalog_rows:
+                    class_number = str(row.get("class_nbr") or "").strip()
+                    if not class_number:
+                        continue
+                    subject = str(row.get("subject") or "").strip()
+                    catalog_number = str(row.get("catalog_nbr") or "").strip()
+                    course_code = " ".join(part for part in (subject, catalog_number) if part)
+                    loaded_sections[class_number] = Section(
+                        course=course_code,
+                        title=str(row.get("title") or ""),
+                        number=str(row.get("section_nbr") or ""),
+                        class_number=class_number,
+                        meeting=str(row.get("time_display") or ""),
+                        initial_status=str(row.get("status") or "Unknown"),
+                        professor=str(row.get("instructor_name") or ""),
+                        days=str(row.get("days") or ""),
+                        time_display=str(row.get("time_display") or ""),
+                        units=str(row.get("units") or ""),
+                        instruction_type=str(row.get("instruction_type") or ""),
+                        session_type=str(row.get("session_type") or ""),
+                        location=str(row.get("location") or ""),
+                        comments=str(row.get("comments") or ""),
+                        session=str(row.get("session") or ""),
+                        database_id=int(row["id"]) if row.get("id") is not None else None,
+                    )
+                SECTIONS.clear()
+                SECTIONS.update(loaded_sections)
+                if not loaded_sections:
+                    self.catalog_error = "Supabase returned no Spring 2027 course sections."
+            except Exception as error:
+                SECTIONS.clear()
+                self.catalog_error = f"Could not load the Supabase course catalog: {error}"
+        else:
+            SECTIONS.clear()
+            self.catalog_error = "Sign in to BeachWatch to load the Supabase course catalog."
+        self.preferences = {
+            "monitoring_enabled": False,
+            "check_interval_seconds": 30,
+            "notify_in_app": True,
+            "notify_email": False,
+        }
+        if preferences:
+            self.preferences.update(preferences)
+        self.preferences["monitoring_enabled"] = self.preferences.get("monitoring_enabled") is True
+        self.preferences["check_interval_seconds"] = int(self.preferences.get("check_interval_seconds") or 30)
+        self.preferences["notify_in_app"] = self.preferences.get("notify_in_app") is True
+        self.preferences["notify_email"] = self.preferences.get("notify_email") is True
+        self.notify_in_app = self.preferences["notify_in_app"]
+        self.notify_email = self.preferences["notify_email"]
         self.selected = None
         self.popups = []
-        root.title("BeachWatch · Demo Mode")
+        root.title("BeachWatch")
         root.geometry("970x680")
         root.minsize(780, 590)
         root.configure(background="#f6f3ec")
@@ -158,34 +238,93 @@ class BeachWatch:
         header = tk.Frame(root, bg="#182922", padx=24, pady=16)
         header.pack(fill="x")
         tk.Label(header, text="BeachWatch", font=("Arial", 24, "bold"), bg="#182922", fg="#fffaf0").pack(side="left")
-        tk.Label(header, text="DEMO MODE · SIMULATED MYCSULB", font=("Arial", 10, "bold"),
+        tk.Label(header, text="SPRING 2027 · SUPABASE CATALOG", font=("Arial", 10, "bold"),
                  bg="#f2d184", fg="#182922", padx=12, pady=6).pack(side="right")
 
         controls = ttk.Frame(root, padding=(20, 12))
         controls.pack(fill="x")
         self.session = ttk.Label(controls, style="Status.TLabel")
         self.session.pack(side="left")
-        self.account = ttk.Button(controls, command=self.toggle_session)
+        self.account = ttk.Button(controls, text="Connect to MyCSULB", command=self.toggle_mycsulb)
         self.account.pack(side="left", padx=12)
+        if self.auth and self.auth.user:
+            user_email = self.auth.user.get("email", "")
+            ttk.Label(controls, text=f"Signed in: {user_email}").pack(side="left", padx=(8, 0))
+            ttk.Button(controls, text="Sign out", command=self.sign_out).pack(side="right", padx=(8, 0))
         ttk.Button(controls, text="Reset demo", command=self.reset).pack(side="right")
 
         self.tabs = ttk.Notebook(root)
         self.tabs.pack(fill="both", expand=True, padx=20, pady=(0, 12))
-        self.notice = ttk.Label(root, text="Connect the demo account, then search for CECS 323.", padding=(22, 0, 22, 12))
+        startup_text = (
+            "Account preferences loaded: "
+            f"Monitoring {'ON' if self.preferences['monitoring_enabled'] else 'OFF'} · "
+            f"Interval {self.preferences['check_interval_seconds']}s · "
+            f"In-app {'ON' if self.preferences['notify_in_app'] else 'OFF'} · "
+            f"Email {'ON' if self.preferences['notify_email'] else 'OFF'}"
+        )
+        self.notice = ttk.Label(root, text=startup_text, padding=(22, 0, 22, 12))
         self.notice.pack(fill="x")
         catalog = self.tab("Class Search", "Find a class")
         search = ttk.Frame(catalog)
         search.pack(fill="x", pady=(0, 12))
-        ttk.Label(search, text="Course code or title").pack(side="left", padx=(0, 10))
+
+        search_by_row = ttk.Frame(search)
+        search_by_row.pack(fill="x", pady=(0, 6))
+        ttk.Label(search_by_row, text="Search By").pack(side="left", padx=(0, 10))
+        self.search_by = tk.StringVar(value="Course")
+        self.search_by_dropdown = ttk.Combobox(
+            search_by_row,
+            textvariable=self.search_by,
+            values=("Course", "Course Number", "Title", "Professor"),
+            state="readonly",
+            width=24,
+        )
+        self.search_by_dropdown.pack(side="left")
+        self.search_by_dropdown.bind("<<ComboboxSelected>>", self.on_search_field_changed)
+
+        search_input_row = ttk.Frame(search)
+        search_input_row.pack(fill="x")
         self.query = tk.StringVar()
-        ttk.Entry(search, textvariable=self.query, width=34).pack(side="left")
-        self.query.trace_add("write", self.search)
-        self.catalog = self.table(catalog, ("Course / section", "Title", "Availability"), (220, 270, 120))
+        self.search_entry = ttk.Entry(search_input_row, textvariable=self.query, width=34)
+        self.search_entry.pack(side="left")
+        self.search_entry.bind("<Return>", self.search)
+        ttk.Button(
+            search_input_row, text="Search", command=self.apply_search
+        ).pack(side="left", padx=(8, 0))
+        ttk.Button(
+            search_input_row, text="Reset", command=self.reset_search
+        ).pack(side="left", padx=(8, 0))
+        self.search_results_label = ttk.Label(search, text="")
+        self.search_results_label.pack(anchor="w", pady=(4, 0))
+        self.search_results_label.bind("<Configure>", lambda _event: None)
+        self.search_entry.bind("<Return>", lambda _event: self.apply_search())
+        catalog_columns = (
+            "Course Number", "Course", "Title", "Section Number",
+            "Professor", "Days", "Times", "Availability"
+        )
+        # Pack the details panel at the bottom first so the expanding course
+        # table cannot push it below the visible window.
+        details_panel = ttk.LabelFrame(catalog, text="Selected class details", padding=(10, 7))
+        details_panel.pack(side="bottom", fill="x", pady=(10, 6))
+        self.details = ttk.Label(
+            details_panel,
+            text="Select a course above to view its additional information.",
+            justify="left", anchor="w"
+        )
+        self.details.pack(fill="x", anchor="w")
+        self.add = ttk.Button(
+            details_panel, text="Add section to watchlist",
+            state="disabled", command=self.add_watch
+        )
+        self.add.pack(anchor="w", pady=(7, 0))
+
+        self.catalog = self.table(
+            catalog, catalog_columns,
+            (105, 155, 230, 100, 150, 90, 150, 125)
+        )
         self.catalog.bind("<<TreeviewSelect>>", self.select_class)
-        self.details = ttk.Label(catalog, text="Select a section to see its class number and meeting time.", padding=(0, 10))
-        self.details.pack(fill="x")
-        self.add = ttk.Button(catalog, text="Add section to watchlist", state="disabled", command=self.add_watch)
-        self.add.pack(anchor="w")
+        if self.catalog_error:
+            self.notice.config(text=self.catalog_error)
 
         watch = self.tab("Watchlist", "Watched sections")
         self.watch = self.table(watch, ("Course / section", "Last known status", "Monitoring"), (260, 180, 180))
@@ -212,15 +351,50 @@ class BeachWatch:
         health = self.tab("System Health", "Monitoring health")
         self.health = ttk.Label(health, style="Status.TLabel", justify="left")
         self.health.pack(anchor="w")
+        prefs = ttk.LabelFrame(health, text="Account monitoring preferences", padding=10)
+        prefs.pack(fill="x", pady=(10, 10))
+        self.monitoring_pref_var = tk.BooleanVar(value=bool(self.preferences["monitoring_enabled"]))
+        self.notify_app_var = tk.BooleanVar(value=self.notify_in_app)
+        self.notify_email_var = tk.BooleanVar(value=self.notify_email)
+        self.interval_var = tk.StringVar(value=str(self.preferences["check_interval_seconds"]))
+        self.monitoring_pref_check = ttk.Checkbutton(
+            prefs, text="Monitoring enabled for this account",
+            variable=self.monitoring_pref_var
+        )
+        self.monitoring_pref_check.grid(row=0, column=0, sticky="w", padx=4, pady=3)
+        ttk.Label(prefs, text="Check interval (seconds; minimum 30)").grid(row=1, column=0, sticky="w", padx=4)
+        self.interval_spinbox = ttk.Spinbox(
+            prefs, from_=30, to=86400, increment=30, width=10,
+            textvariable=self.interval_var
+        )
+        self.interval_spinbox.grid(row=1, column=1, sticky="w", padx=4)
+        self.notify_app_check = ttk.Checkbutton(
+            prefs, text="In-app notifications", variable=self.notify_app_var
+        )
+        self.notify_app_check.grid(row=2, column=0, sticky="w", padx=4)
+        self.notify_email_check = ttk.Checkbutton(
+            prefs, text="Email notification preference (delivery not implemented)",
+            variable=self.notify_email_var
+        )
+        self.notify_email_check.grid(row=3, column=0, sticky="w", padx=4)
+
+        # Explicitly hydrate the visible controls from the normalized account
+        # preferences. Clear ttk's alternate state to avoid ambiguous blue boxes.
+        self._apply_preferences_to_widgets()
+        ttk.Button(prefs, text="Save preferences", command=self.save_preferences).grid(row=0, column=1, padx=4)
         self.expire = ttk.Button(health, text="Simulate session expiry", command=self.expire_session)
         self.expire.pack(anchor="w", pady=(4, 12))
         self.checks = self.table(health, ("When", "Section", "Result"), (160, 185, 355))
 
         alerts = self.tab("Notifications", "Desktop alert deliveries")
         self.deliveries = self.table(alerts, ("When", "Section", "Change", "Delivery"), (170, 205, 180, 110))
+        self.cloud_notifications = self.table(alerts, ("Saved at", "Notification", "Message"), (170, 250, 350))
+        ttk.Label(alerts, text="Account notification history (synced from Supabase)",
+                  padding=(0, 10, 0, 4)).pack(anchor="w")
         self.search()
         self.refresh()
-        self.root.after(3000, self.tick)
+        interval_ms = int(self.preferences.get("check_interval_seconds", 30)) * 1000
+        self.root.after(max(1000, interval_ms), self.tick)
 
     def tab(self, label, heading):
         panel = ttk.Frame(self.tabs, padding=16)
@@ -234,8 +408,10 @@ class BeachWatch:
         region.pack(fill="both", expand=True)
         table = ttk.Treeview(region, columns=labels, show="headings", selectmode="browse", height=6)
         scroll = ttk.Scrollbar(region, orient="vertical", command=table.yview)
-        table.configure(yscrollcommand=scroll.set)
+        xscroll = ttk.Scrollbar(region, orient="horizontal", command=table.xview)
+        table.configure(yscrollcommand=scroll.set, xscrollcommand=xscroll.set)
         scroll.pack(side="right", fill="y")
+        xscroll.pack(side="bottom", fill="x")
         table.pack(side="left", fill="both", expand=True)
         for label, width in zip(labels, widths):
             table.heading(label, text=label)
@@ -255,49 +431,299 @@ class BeachWatch:
         last = self.monitor.latest(section_id)
         return last[0] if last else SECTIONS[section_id].initial_status
 
+    def on_search_field_changed(self, _event=None):
+        """Synchronize the selected dropdown value with the search field variable."""
+        self.search_by.set(self.search_by_dropdown.get().strip())
+
+    def apply_search(self):
+        """Filter the catalog using the current dropdown selection and entry text."""
+        query = " ".join(str(self.search_entry.get()).casefold().split())
+        # Read the visible dropdown value at click time, not a cached default.
+        search_field = self.search_by_dropdown.get().strip()
+        field_values = {
+            "Course": lambda section, key: section.course,
+            "Course Number": lambda section, key: key,
+            "Title": lambda section, key: section.title,
+            "Professor": lambda section, key: section.professor,
+        }
+        getter = field_values.get(search_field)
+
+        rows = []
+        for key, section in SECTIONS.items():
+            searchable = getter(section, key) if getter else ""
+            searchable = " ".join(str(searchable or "").casefold().split())
+            # Case-insensitive substring matching: 6061 matches class number 6061.
+            if not query or query in searchable:
+                rows.append((key, (
+                    section.class_number,
+                    section.course,
+                    section.title,
+                    section.number,
+                    section.professor,
+                    section.days,
+                    section.time_display,
+                    self.status(key),
+                )))
+
+        self.fill(self.catalog, rows)
+        self.selected = None
+        self.details.config(text="Select a course above to view its additional information.")
+        self.add.config(state="disabled")
+        self.search_results_label.config(
+            text=f"Search By {search_field}: Showing {len(rows):,} of {len(SECTIONS):,} course sections"
+        )
+        self.catalog.update_idletasks()
+
+    def reset_search(self):
+        """Clear the search and restore the complete course catalog."""
+        self.search_entry.delete(0, "end")
+        self.query.set("")
+        self.apply_search()
+
     def search(self, *_):
-        terms = self.query.get().casefold().split()
-        self.fill(self.catalog, (
-            (key, (section.name, section.title, self.status(key))) for key, section in SECTIONS.items()
-            if all(term in f"{section.name} {section.title} {key}".casefold() for term in terms)
-        ))
-        self.select_class()
+        # Retain compatibility with existing refresh/startup calls.
+        self.apply_search()
 
     def select_class(self, _event=None):
         selected = self.catalog.selection()
         self.selected = selected[0] if selected else None
         if self.selected is None:
-            self.details.config(text="Select a section to see its class number and meeting time.")
+            self.details.config(text="Select a course above to view its additional information.")
             self.add.config(state="disabled")
             return
         section = SECTIONS[self.selected]
-        self.details.config(text=f"{section.title} · 3 units · Class {section.class_number}\n{section.meeting}")
+        instruction_session = " - ".join(
+            value for value in (section.instruction_type, section.session_type) if value
+        ) or "Not provided"
+        session_display = section.session or "Not provided"
+        if session_display == "Spring":
+            session_display = "Spring 2027"
+        detail_text = (
+            f"Units: {section.units or 'Not provided'}\n"
+            f"{instruction_session}\n"
+            f"Location: {section.location or 'Not provided'}\n"
+            f"Comments: {section.comments or 'None'}\n"
+            f"{session_display}"
+        )
+        self.details.config(text=detail_text)
         self.add.config(state="disabled" if self.selected in self.monitor.watched() else "normal")
 
     def add_watch(self):
         if self.selected:
+            if self.auth:
+                try:
+                    self.auth.add_watchlist_section(SECTIONS[self.selected])
+                except Exception as error:
+                    messagebox.showerror(
+                        "Could not save watchlist",
+                        f"BeachWatch could not save this section to Supabase.\\n\\n{error}",
+                        parent=self.root,
+                    )
+                    return
             self.monitor.watch(self.selected)
-            self.notice.config(text=f"Watching {SECTIONS[self.selected].name}.")
+            self.notice.config(text=f"Watching {SECTIONS[self.selected].name}. Saved to your account.")
             self.refresh()
             self.tabs.select(1)
 
     def remove_watch(self):
         selected = self.watch.selection()
         if selected:
+            if self.auth:
+                try:
+                    self.auth.remove_watchlist_section(SECTIONS[selected[0]].class_number)
+                except Exception as error:
+                    messagebox.showerror(
+                        "Could not remove watchlist entry",
+                        f"BeachWatch could not remove this section from Supabase.\\n\\n{error}",
+                        parent=self.root,
+                    )
+                    return
             self.monitor.unwatch(selected[0])
             if not self.monitor.watched():
                 self.monitor.active = False
-            self.notice.config(text="Section removed from the watchlist.")
+            self.notice.config(text="Section removed from your account watchlist.")
             self.refresh()
 
-    def toggle_session(self):
-        if self.provider.session == "Connected":
-            self.provider.session = "Disconnected"
-            self.monitor.active = False
-            self.notice.config(text="Demo account disconnected. Monitoring stopped.")
-        else:
-            self.provider.session = "Connected"
-            self.notice.config(text="Demo account connected. Start monitoring from the Watchlist tab.")
+    def _apply_preferences_to_widgets(self):
+        values = {
+            "monitoring_enabled": self.preferences["monitoring_enabled"],
+            "check_interval_seconds": self.preferences["check_interval_seconds"],
+            "notify_in_app": self.preferences["notify_in_app"],
+            "notify_email": self.preferences["notify_email"],
+        }
+        self.monitoring_pref_var.set(values["monitoring_enabled"])
+        self.notify_app_var.set(values["notify_in_app"])
+        self.notify_email_var.set(values["notify_email"])
+        self.interval_var.set(str(values["check_interval_seconds"]))
+
+        for widget, enabled in (
+            (self.monitoring_pref_check, values["monitoring_enabled"]),
+            (self.notify_app_check, values["notify_in_app"]),
+            (self.notify_email_check, values["notify_email"]),
+        ):
+            widget.state(["!alternate"])
+            widget.state(["selected"] if enabled else ["!selected"])
+
+        # Force the spinbox display to refresh from the saved interval.
+        self.interval_spinbox.delete(0, "end")
+        self.interval_spinbox.insert(0, str(values["check_interval_seconds"]))
+
+    def save_preferences(self):
+        # Read the live widget state/value directly, rather than trusting
+        # potentially stale Tk variables.
+        raw_values = {
+            "monitoring_widget_selected": self.monitoring_pref_check.instate(["selected"]),
+            "interval_widget_text": self.interval_spinbox.get().strip(),
+            "notify_app_widget_selected": self.notify_app_check.instate(["selected"]),
+            "notify_email_widget_selected": self.notify_email_check.instate(["selected"]),
+            "monitoring_variable": repr(self.monitoring_pref_var.get()),
+            "interval_variable": repr(self.interval_var.get()),
+            "notify_app_variable": repr(self.notify_app_var.get()),
+            "notify_email_variable": repr(self.notify_email_var.get()),
+        }
+        try:
+            interval_text = raw_values["interval_widget_text"]
+            interval = int(interval_text)
+            if interval < 30 or interval > 86400:
+                raise ValueError("Check interval must be between 30 and 86400 seconds.")
+
+            prefs = {
+                "monitoring_enabled": bool(raw_values["monitoring_widget_selected"]),
+                "check_interval_seconds": interval,
+                "notify_in_app": bool(raw_values["notify_app_widget_selected"]),
+                "notify_email": bool(raw_values["notify_email_widget_selected"]),
+            }
+            if not self.auth:
+                raise RuntimeError("No signed-in Supabase account is attached to this dashboard.")
+
+            saved = self.auth.save_monitoring_preferences(**prefs)
+            verified = {key: saved.get(key) for key in prefs}
+            if verified != prefs:
+                raise RuntimeError(
+                    f"Verification mismatch. Widget values sent: {prefs}; Supabase values: {verified}"
+                )
+
+            self.preferences.update(saved)
+            self.notify_in_app = bool(saved["notify_in_app"])
+            self.notify_email = bool(saved["notify_email"])
+            self.monitor.active = bool(saved["monitoring_enabled"]) and self.provider.session == "Connected"
+
+            self._apply_preferences_to_widgets()
+
+            diagnostic = (
+                "Live values read directly from the widgets:\n"
+                f"  Monitoring selected: {raw_values['monitoring_widget_selected']}\n"
+                f"  Interval shown: {raw_values['interval_widget_text']} seconds\n"
+                f"  In-app selected: {raw_values['notify_app_widget_selected']}\n"
+                f"  Email selected: {raw_values['notify_email_widget_selected']}\n\n"
+                "Tk variable values (for comparison):\n"
+                f"  Monitoring variable: {raw_values['monitoring_variable']}\n"
+                f"  Interval variable: {raw_values['interval_variable']}\n"
+                f"  In-app variable: {raw_values['notify_app_variable']}\n"
+                f"  Email variable: {raw_values['notify_email_variable']}\n\n"
+                "Values sent to Supabase:\n"
+                f"  Monitoring: {prefs['monitoring_enabled']}\n"
+                f"  Check interval: {prefs['check_interval_seconds']} seconds\n"
+                f"  In-app notifications: {prefs['notify_in_app']}\n"
+                f"  Email preference: {prefs['notify_email']}\n\n"
+                "Values read back and verified from Supabase:\n"
+                f"  Monitoring: {verified['monitoring_enabled']}\n"
+                f"  Check interval: {verified['check_interval_seconds']} seconds\n"
+                f"  In-app notifications: {verified['notify_in_app']}\n"
+                f"  Email preference: {verified['notify_email']}"
+            )
+            self.notice.config(text="Preferences saved and verified in your BeachWatch account.")
+            messagebox.showinfo(
+                "Preferences saved — widget-state verification",
+                diagnostic,
+                parent=self.root,
+            )
+            self.refresh()
+        except ValueError as error:
+            messagebox.showerror("Invalid preferences", str(error), parent=self.root)
+        except Exception as error:
+            messagebox.showerror(
+                "Could not verify preferences",
+                "BeachWatch could not confirm the settings you selected.\n\n"
+                f"Live widget values:\n"
+                f"  Monitoring selected: {raw_values['monitoring_widget_selected']}\n"
+                f"  Interval shown: {raw_values['interval_widget_text']}\n"
+                f"  In-app selected: {raw_values['notify_app_widget_selected']}\n"
+                f"  Email selected: {raw_values['notify_email_widget_selected']}\n\n"
+                f"Tk variable values:\n"
+                f"  Monitoring: {raw_values['monitoring_variable']}\n"
+                f"  Interval: {raw_values['interval_variable']}\n"
+                f"  In-app: {raw_values['notify_app_variable']}\n"
+                f"  Email: {raw_values['notify_email_variable']}\n\n"
+                f"Details: {error}",
+                parent=self.root,
+            )
+
+    def sign_out(self):
+        if not messagebox.askyesno("Sign out", "Sign out of BeachWatch?", parent=self.root):
+            return
+        self.mycsulb_auth.close()
+        if self.auth:
+            self.auth.sign_out()
+        self.root.destroy()
+        if self.account_root and self.account_root.winfo_exists():
+            self.account_root.deiconify()
+            self.account_root.update_idletasks()
+            # Rebuild the account screen in its signed-out state.
+            callback = getattr(self.account_root, "_beachwatch_show_login", None)
+            if callback:
+                callback()
+
+    def toggle_mycsulb(self):
+        """Open CSULB, then verify and hide that same Chromium window on the second click."""
+        if self.mycsulb_auth.is_connected():
+            self.mycsulb_auth.close()
+            self.mycsulb_login_pending = False
+            self.notice.config(text="MyCSULB disconnected. The browser session was closed.")
+            self.refresh()
+            return
+
+        if self.mycsulb_auth.context is None:
+            try:
+                self.mycsulb_auth.open_for_login()
+                self.mycsulb_login_pending = True
+                self.account.config(text="Click After Login Into MyCSULB", state="normal")
+                self.notice.config(
+                    text="Complete your CSULB/Microsoft login in the Chromium window. "
+                         "When the Enrollment Cart page is visible, return here and click "
+                         "'Click After Login Into MyCSULB'."
+                )
+            except Exception as error:
+                self.mycsulb_login_pending = False
+                self.notice.config(text=f"Could not open MyCSULB ({type(error).__name__}): {error}")
+                messagebox.showerror(
+                    "MyCSULB connection error",
+                    f"{type(error).__name__}: {error}",
+                    parent=self.root,
+                )
+                self.refresh()
+            return
+
+        # Second click: verify the target page and hide (do not close) the same browser.
+        try:
+            self.mycsulb_auth.verify_enrollment_cart()
+            if not self.mycsulb_auth.hide_window():
+                raise AuthenticationError(
+                    "The Enrollment Cart page was verified, but BeachWatch could not hide "
+                    "the Chromium window. The browser remains open; check that this is running "
+                    "on Windows and that the Chromium window belongs to this BeachWatch session."
+                )
+            self.mycsulb_login_pending = False
+            self.notice.config(
+                text="MyCSULB connected. The Chromium window is hidden and its live session "
+                     "remains running for later use."
+            )
+        except AuthenticationError as error:
+            self.notice.config(text=f"MyCSULB verification/hide failed: {error}")
+            messagebox.showwarning("MyCSULB not ready", str(error), parent=self.root)
+        except Exception as error:
+            self.notice.config(text=f"MyCSULB connection error: {error}")
+            messagebox.showerror("MyCSULB connection error", str(error), parent=self.root)
         self.refresh()
 
     def toggle_monitor(self):
@@ -310,6 +736,18 @@ class BeachWatch:
             self.monitor.active = True
             self.notice.config(text="Monitoring started. Stage a seat opening to see an alert on the next check.")
             self.run_check()
+        if self.auth:
+            try:
+                self.preferences["monitoring_enabled"] = self.monitor.active
+                self.auth.save_monitoring_preferences(
+                    monitoring_enabled=self.monitor.active,
+                    check_interval_seconds=int(self.preferences.get("check_interval_seconds", 30)),
+                    notify_in_app=self.notify_in_app,
+                    notify_email=self.notify_email,
+                )
+                self.monitoring_pref_var.set(self.monitor.active)
+            except Exception as error:
+                self.notice.config(text=f"Monitoring state changed locally; cloud preference save failed: {error}")
         self.refresh()
 
     def stage_opening(self):
@@ -339,7 +777,8 @@ class BeachWatch:
         if self.monitor.active:
             self.run_check()
         self.refresh()
-        self.root.after(3000, self.tick)
+        interval_ms = int(self.preferences.get("check_interval_seconds", 30)) * 1000
+        self.root.after(max(1000, interval_ms), self.tick)
 
     def show_alert(self, section, before, after):
         popup = tk.Toplevel(self.root)
@@ -356,20 +795,36 @@ class BeachWatch:
     def refresh(self):
         for event_id, section, before, after in self.monitor.pending():
             try:
-                self.show_alert(section, before, after)
+                if self.auth:
+                    self.auth.add_availability_notification(SECTIONS[section], before, after)
+                if self.notify_in_app:
+                    self.show_alert(section, before, after)
+            except Exception as error:
+                self.monitor.mark_delivery(event_id, "Failed")
+                self.notice.config(text=f"Notification sync failed: {error}")
             except tk.TclError:
                 self.monitor.mark_delivery(event_id, "Failed")
             else:
-                self.monitor.mark_delivery(event_id, "Displayed")
+                self.monitor.mark_delivery(event_id, "Stored")
                 self.notice.config(text=f"{SECTIONS[section].name} changed from {before} to {after}.")
 
-        self.session.config(text=f"Demo account · {self.provider.session}")
-        self.account.config(text={"Connected": "Disconnect", "Disconnected": "Connect demo account", "Expired": "Reconnect demo account"}[self.provider.session])
+        connected = self.mycsulb_auth.is_connected()
+        if connected:
+            session_label = "MyCSULB Enrollment Cart · Connected"
+            button_label = "Disconnect MyCSULB"
+        elif self.mycsulb_login_pending and self.mycsulb_auth.context is not None:
+            session_label = "MyCSULB · Login in progress"
+            button_label = "Click After Login Into MyCSULB"
+        else:
+            session_label = "MyCSULB Enrollment Cart · Disconnected"
+            button_label = "Connect to MyCSULB"
+        self.session.config(text=session_label)
+        self.account.config(text=button_label)
         self.expire.config(state="normal" if self.monitor.active else "disabled")
         self.monitor_button.config(text="Stop monitoring" if self.monitor.active else "Start monitoring")
         running = "Active" if self.monitor.active else "Stopped"
         watched = self.monitor.watched()
-        self.fill(self.watch, ((key, (SECTIONS[key].name, self.status(key), running)) for key in watched))
+        self.fill(self.watch, ((key, (SECTIONS[key].name, self.status(key), running)) for key in watched if key in SECTIONS))
         self.search()
 
         db = self.monitor.db
@@ -394,6 +849,25 @@ class BeachWatch:
         self.fill(self.checks, ((str(key), (display_time(at), SECTIONS[section].name, error or status))
                   for key, section, at, status, error in checks))
 
+        if self.auth:
+            try:
+                cloud_rows = self.auth.get_notification_history()
+                self.fill(
+                    self.cloud_notifications,
+                    (
+                        (str(row["id"]), (
+                            (row.get("created_at") or "")[:19].replace("T", " "),
+                            row.get("title") or "BeachWatch notification",
+                            row.get("message") or "",
+                        ))
+                        for row in cloud_rows
+                    ),
+                )
+            except Exception as error:
+                self.fill(self.cloud_notifications, [
+                    ("sync-error", ("Unavailable", "Could not load Supabase history", str(error)))
+                ])
+
     def reset(self):
         if messagebox.askyesno("Reset demo", "Clear this local demo's watchlist, history, and alerts?", parent=self.root):
             self.monitor.reset()
@@ -410,19 +884,130 @@ class BeachWatch:
             self.tabs.select(0)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db", default=str(Path(__file__).with_name("beachwatch_demo.sqlite3")))
-    args = parser.parse_args()
+def launch_dashboard(account_root, auth):
+    """Launch the dashboard after restoring account preferences and cloud watchlist."""
     root = tk.Tk()
     provider = DemoProvider()
-    db = sqlite3.connect(args.db)
+    user_id = (auth.user or {}).get("id", "local")
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", user_id)
+    db_path = Path(__file__).with_name(f"beachwatch_{safe_id}.sqlite3")
+    db = sqlite3.connect(str(db_path))
     try:
         monitor = Monitor(db, provider)
+
+        # Load the live catalog before syncing saved watchlist entries.
+        # Watchlist IDs in the local monitor are class numbers, while Supabase
+        # stores course_sections.id as the foreign key.
+        catalog_rows = auth.get_course_catalog(semester_id=1)
+        loaded_sections = {}
+        for row in catalog_rows:
+            class_number = str(row.get("class_nbr") or "").strip()
+            if not class_number:
+                continue
+            subject = str(row.get("subject") or "").strip()
+            catalog_number = str(row.get("catalog_nbr") or "").strip()
+            course_code = " ".join(part for part in (subject, catalog_number) if part)
+            loaded_sections[class_number] = Section(
+                course=course_code,
+                title=str(row.get("title") or ""),
+                number=str(row.get("section_nbr") or ""),
+                class_number=class_number,
+                meeting=str(row.get("time_display") or ""),
+                initial_status=str(row.get("status") or "Unknown"),
+                professor=str(row.get("instructor_name") or ""),
+                days=str(row.get("days") or ""),
+                time_display=str(row.get("time_display") or ""),
+                units=str(row.get("units") or ""),
+                instruction_type=str(row.get("instruction_type") or ""),
+                session_type=str(row.get("session_type") or ""),
+                location=str(row.get("location") or ""),
+                comments=str(row.get("comments") or ""),
+                session=str(row.get("session") or ""),
+                database_id=int(row["id"]) if row.get("id") is not None else None,
+            )
+        if not loaded_sections:
+            raise RuntimeError("Supabase returned no Spring 2027 course sections; watchlist sync was not attempted.")
+        SECTIONS.clear()
+        SECTIONS.update(loaded_sections)
+
+        preferences = {
+            "monitoring_enabled": False,
+            "check_interval_seconds": 30,
+            "notify_in_app": True,
+            "notify_email": False,
+        }
+        try:
+            preferences = auth.get_monitoring_preferences()
+        except Exception as error:
+            messagebox.showwarning(
+                "Monitoring preferences unavailable",
+                "Could not load your saved preferences. Defaults will be used.\\n\\n"
+                + str(error),
+                parent=root,
+            )
+
+        # Migrate local-only watchlist entries, then make Supabase authoritative.
+        try:
+            for local_section_id in monitor.watched():
+                if local_section_id in SECTIONS:
+                    auth.add_watchlist_section(SECTIONS[local_section_id])
+
+            cloud_class_numbers = set(auth.get_watchlist_class_numbers())
+            class_to_demo_id = {
+                section.class_number: section_id
+                for section_id, section in SECTIONS.items()
+            }
+            cloud_section_ids = [
+                class_to_demo_id[class_number]
+                for class_number in cloud_class_numbers
+                if class_number in class_to_demo_id
+            ]
+            monitor.replace_watchlist(cloud_section_ids)
+        except Exception as error:
+            messagebox.showwarning(
+                "Cloud watchlist sync unavailable",
+                "Your local watchlist was preserved, but Supabase sync failed.\\n\\n"
+                + str(error),
+                parent=root,
+            )
+
         for section_id in SECTIONS:
             last = monitor.latest(section_id)
             if last:
                 provider.staged[section_id] = last[0]
+
+        dashboard = BeachWatch(
+            root, monitor, provider, auth=auth, account_root=account_root,
+            preferences=preferences,
+        )
+        root._beachwatch_dashboard = dashboard.mycsulb_auth
+        def close_dashboard():
+            try:
+                dashboard_auth = getattr(root, "_beachwatch_dashboard", None)
+                if dashboard_auth:
+                    dashboard_auth.close()
+            finally:
+                root.destroy()
+                account_root.destroy()
+
+        # Close the persistent UC1 browser when the dashboard exits.
+        root.protocol("WM_DELETE_WINDOW", close_dashboard)
+        root.mainloop()
+    finally:
+        db.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db", default=None, help="Optional SQLite database path.")
+    args = parser.parse_args()
+    # Standalone demo mode remains available for local UI testing.
+    root = tk.Tk()
+    provider = DemoProvider()
+    db_path = args.db or str(Path(__file__).with_name("beachwatch_demo.sqlite3"))
+    db = sqlite3.connect(db_path)
+    try:
+        monitor = Monitor(db, provider)
         BeachWatch(root, monitor, provider)
         root.mainloop()
     finally:

@@ -145,6 +145,45 @@ class SupabaseAccount:
             )
         return rows[0] if rows else {"id": self.user["id"], "display_name": ""}
 
+    def get_course_catalog(self, semester_id: int = 1) -> list[dict]:
+        """Fetch every section for a semester from the Supabase course_sections catalog."""
+        token = self._access_token()
+        columns = (
+            "id,section_nbr,class_nbr,status,semester_id,instructor_name,days,"
+            "start_time,end_time,time_display,location,instruction_type,comments,"
+            "units,subject,catalog_nbr,title,session,session_type"
+        )
+        rows: list[dict] = []
+        page_size = 1000
+        offset = 0
+        while True:
+            page = self._request(
+                "GET",
+                "/rest/v1/course_sections?semester_id=eq." + str(int(semester_id))
+                + "&select=" + columns
+                + "&order=subject.asc,catalog_nbr.asc,section_nbr.asc"
+                + f"&limit={page_size}&offset={offset}",
+                token=token,
+            )
+            if not page:
+                break
+            rows.extend(page)
+            if len(page) < page_size:
+                break
+            offset += page_size
+        return rows
+
+    def get_course_section_id(self, class_number: str, semester_id: int = 1) -> int | None:
+        """Resolve an existing catalog row; never create a duplicate course section."""
+        rows = self._request(
+            "GET",
+            "/rest/v1/course_sections?class_nbr=eq." + quote(str(class_number), safe="")
+            + "&semester_id=eq." + str(int(semester_id))
+            + "&select=id&limit=1",
+            token=self._access_token(),
+        )
+        return int(rows[0]["id"]) if rows else None
+
     def _ensure_student(self) -> int:
         token = self._access_token()
         email = (self.user or {}).get("email", "").strip().lower()
@@ -165,39 +204,23 @@ class SupabaseAccount:
         )
         return int(created[0]["id"])
 
-    def _ensure_demo_section(self, section) -> int:
-        token = self._access_token()
-        subject, catalog_nbr = section.course.split(maxsplit=1)
-        courses = self._request(
-            "GET", "/rest/v1/courses?subject=eq." + quote(subject, safe="") +
-            "&catalog_nbr=eq." + quote(catalog_nbr, safe="") + "&select=id&limit=1",
-            token=token,
-        )
-        if courses:
-            course_id = int(courses[0]["id"])
-        else:
-            created = self._request(
-                "POST", "/rest/v1/courses", token=token,
-                payload={"subject": subject, "catalog_nbr": catalog_nbr,
-                         "title": section.title, "units": 3},
-                extra_headers={"Prefer": "return=representation"},
+    def _resolve_catalog_section_id(self, section) -> int:
+        """Resolve a Spring 2027 catalog row without creating demo course records."""
+        # Catalog-backed Section objects already carry the primary key from Supabase.
+        database_id = getattr(section, "database_id", None)
+        if database_id is not None:
+            return int(database_id)
+
+        class_number = str(getattr(section, "class_number", "")).strip()
+        if not class_number:
+            raise BeachWatchAuthError("The selected course has no class number.")
+
+        section_id = self.get_course_section_id(class_number, semester_id=1)
+        if section_id is None:
+            raise BeachWatchAuthError(
+                f"Class number {class_number} was not found in the Spring 2027 catalog."
             )
-            course_id = int(created[0]["id"])
-        sections = self._request(
-            "GET", "/rest/v1/course_sections?class_nbr=eq." +
-            quote(section.class_number, safe="") + "&term=eq." +
-            quote(DEMO_TERM, safe="") + "&select=id&limit=1", token=token,
-        )
-        if sections:
-            return int(sections[0]["id"])
-        created_section = self._request(
-            "POST", "/rest/v1/course_sections", token=token,
-            payload={"course_id": course_id, "term": DEMO_TERM,
-                     "section_nbr": section.number, "class_nbr": section.class_number,
-                     "status": section.initial_status},
-            extra_headers={"Prefer": "return=representation"},
-        )
-        return int(created_section[0]["id"])
+        return section_id
 
     def get_watchlist_class_numbers(self) -> list[str]:
         user_id = quote(self.user["id"], safe="")
@@ -211,36 +234,43 @@ class SupabaseAccount:
         })
 
     def add_watchlist_section(self, section) -> None:
+        """Save an existing Spring 2027 catalog section to the signed-in user's watchlist."""
         student_id = self._ensure_student()
-        section_id = self._ensure_demo_section(section)
+        section_id = self._resolve_catalog_section_id(section)
         user_id = quote(self.user["id"], safe="")
+        token = self._access_token()
+
         existing = self._request(
-            "GET", "/rest/v1/watchlist_entries?user_id=eq." + user_id +
-            "&section_id=eq." + str(section_id) + "&select=id&limit=1",
-            token=self._access_token(),
+            "GET",
+            "/rest/v1/watchlist_entries?user_id=eq." + user_id
+            + "&section_id=eq." + str(section_id) + "&select=id&limit=1",
+            token=token,
         )
         if existing:
             return
+
         self._request(
-            "POST", "/rest/v1/watchlist_entries", token=self._access_token(),
-            payload={"student_id": student_id, "section_id": section_id,
-                     "user_id": self.user["id"], "auto_enroll_enabled": False},
+            "POST", "/rest/v1/watchlist_entries", token=token,
+            payload={
+                "student_id": student_id,
+                "section_id": section_id,
+                "user_id": self.user["id"],
+                "auto_enroll_enabled": False,
+            },
             extra_headers={"Prefer": "return=minimal"},
         )
 
     def remove_watchlist_section(self, class_number: str) -> None:
+        """Remove this user's watchlist entry for a Spring 2027 catalog class number."""
         user_id = quote(self.user["id"], safe="")
-        sections = self._request(
-            "GET", "/rest/v1/course_sections?class_nbr=eq." +
-            quote(str(class_number), safe="") + "&term=eq." +
-            quote(DEMO_TERM, safe="") + "&select=id&limit=1",
-            token=self._access_token(),
-        )
-        if not sections:
+        section_id = self.get_course_section_id(str(class_number), semester_id=1)
+        if section_id is None:
             return
+
         self._request(
-            "DELETE", "/rest/v1/watchlist_entries?user_id=eq." + user_id +
-            "&section_id=eq." + str(sections[0]["id"]),
+            "DELETE",
+            "/rest/v1/watchlist_entries?user_id=eq." + user_id
+            + "&section_id=eq." + str(section_id),
             token=self._access_token(),
         )
 
