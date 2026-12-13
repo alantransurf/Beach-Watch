@@ -147,7 +147,7 @@ def parse_subject_page(html: str) -> tuple[dict[str, str], str]:
             has_seats = has_seats or "seats available" in seat_text.lower()
             statuses[class_number] = OPEN if has_seats else CLOSED
     if not statuses:
-        raise ScheduleUnavailable("The schedule page had no readable section rows.")
+        raise ScheduleUnavailable("Section lookup failed: the schedule page had no readable section rows.")
     return statuses, as_of
 
 
@@ -179,6 +179,9 @@ class CsulbScheduleProvider:
         self.session = "Connected"
         # Kept for compatibility with the demo controls; live checks ignore it.
         self.staged: dict[str, str] = {}
+        # System-health switches (UC16): no network, or force one section's lookup to fail.
+        self.offline = False
+        self.failing: set[str] = set()
         self.last_result: dict[str, AvailabilityResult] = {}
         self._pages: dict[str, tuple[float, dict[str, str], str]] = {}
 
@@ -191,10 +194,10 @@ class CsulbScheduleProvider:
             html = self.fetch(url)
         except urllib.error.HTTPError as error:
             if error.code == 404:
-                raise SectionNotFound(f"No {self.term.replace('_', ' ')} schedule page for subject {subject}.") from error
-            raise ScheduleUnavailable(f"CSULB schedule returned HTTP {error.code}. Will retry.") from error
+                raise SectionNotFound(f"Section lookup failed: no {self.term.replace('_', ' ')} schedule page for subject {subject}.") from error
+            raise ScheduleUnavailable(f"Section lookup failed: CSULB schedule returned HTTP {error.code}. Will retry.") from error
         except (urllib.error.URLError, TimeoutError, OSError) as error:
-            raise ScheduleUnavailable(f"CSULB schedule is unreachable ({error}). Will retry.") from error
+            raise ScheduleUnavailable(f"Section lookup failed: CSULB schedule is unreachable ({error}). Will retry.") from error
         statuses, as_of = parse_subject_page(html)
         self._pages[url] = (self.clock(), statuses, as_of)
         return url, statuses, as_of
@@ -203,13 +206,17 @@ class CsulbScheduleProvider:
         if self.session != "Connected":
             raise SessionExpired("Monitoring session expired. Reconnect to resume checks.")
         class_number = str(section_id).strip()
+        if self.offline:
+            raise ScheduleUnavailable("Network offline: no internet connection. Last known results are kept.")
+        if class_number in self.failing:
+            raise SectionNotFound(f"Section lookup failed: class {class_number} could not be checked.")
         try:
             subject = self.subject_for(class_number)
         except Exception as error:
-            raise SectionNotFound(f"Class {class_number} is not in the course catalog.") from error
+            raise SectionNotFound(f"Section lookup failed: class {class_number} is not in the course catalog.") from error
         url, statuses, as_of = self._subject_page(subject)
         if class_number not in statuses:
-            raise SectionNotFound(f"Class {class_number} was not found on the {subject} schedule page.")
+            raise SectionNotFound(f"Section lookup failed: class {class_number} was not found on the {subject} schedule page.")
         result = AvailabilityResult(class_number, statuses[class_number], subject, as_of, url)
         self.last_result[class_number] = result
         return result
