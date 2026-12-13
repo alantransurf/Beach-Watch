@@ -14,6 +14,7 @@ from tkinter import messagebox, ttk
 
 from auth_manager import AuthenticationError, MyCSULBAuth
 import notifications
+import availability_history as history_module
 from notifications import NotificationDispatcher, alert_from_section
 # UC2 live checks (Samuel Garcia). SessionExpired is shared so Monitor catches both providers.
 from csulb_schedule import CsulbScheduleProvider, SessionExpired, subject_from_course
@@ -384,21 +385,38 @@ class BeachWatch:
         actions.pack(fill="x", pady=(12, 0))
         self.monitor_button = ttk.Button(actions, command=self.toggle_monitor)
         self.monitor_button.pack(side="left")
-        ttk.Button(actions, text="Stage seat opening", command=self.stage_opening).pack(side="left", padx=8)
+        ttk.Button(actions, text="Stage status change", command=self.stage_opening).pack(side="left", padx=8)
+        # UC4: shortcut from a watched section to its history.
+        ttk.Button(actions, text="View history", command=self.view_history).pack(side="right", padx=8)
         ttk.Button(actions, text="Remove selected", command=self.remove_watch).pack(side="right")
-        ttk.Label(watch, text="While active, checks run every 3 seconds. Staging an opening changes the next simulated result.",
+        # Shared by UC4/UC16: sample-data check session until live MyCSULB lookups (UC2) exist.
+        self.sample_session_button = ttk.Button(actions, command=self.toggle_sample_session)
+        self.sample_session_button.pack(side="left")
+        ttk.Label(watch, text="Checks use sample data until live MyCSULB lookups (UC2) are connected. "
+                              "Connect the sample data session, start monitoring, then stage a status change "
+                              "to see it on the next check.",
                   wraplength=650, padding=(0, 12)).pack(anchor="w")
 
         history = self.tab("History", "Availability changes")
         history_controls = ttk.Frame(history)
         history_controls.pack(fill="x", pady=(0, 12))
         ttk.Label(history_controls, text="Section").pack(side="left", padx=(0, 10))
-        self.history_filter = ttk.Combobox(history_controls, state="readonly", width=30,
-                                           values=["All sections", *(section.name for section in SECTIONS.values())])
+        # UC4: filter by watched section, choose the order, explain empty/error states.
+        self.history_keys = [""]
+        self.history_filter = ttk.Combobox(history_controls, state="readonly", width=34,
+                                           values=["All sections"])
         self.history_filter.current(0)
         self.history_filter.pack(side="left")
         self.history_filter.bind("<<ComboboxSelected>>", lambda event: self.refresh())
-        self.history = self.table(history, ("When", "Section", "Previous", "New"), (175, 230, 95, 95))
+        ttk.Label(history_controls, text="Order").pack(side="left", padx=(16, 8))
+        self.history_order = ttk.Combobox(history_controls, state="readonly", width=14,
+                                          values=["Newest first", "Oldest first"])
+        self.history_order.current(0)
+        self.history_order.pack(side="left")
+        self.history_order.bind("<<ComboboxSelected>>", lambda event: self.refresh())
+        self.history_status = ttk.Label(history, text="", padding=(0, 0, 0, 8))
+        self.history_status.pack(anchor="w")
+        self.history = self.table(history, ("When", "Section", "Previous", "New"), (175, 260, 110, 110))
 
         health = self.tab("System Health", "Monitoring health")
         self.health = ttk.Label(health, style="Status.TLabel", justify="left")
@@ -889,6 +907,21 @@ class BeachWatch:
                 self.notice.config(text=f"Monitoring state changed locally; cloud preference save failed: {error}")
         self.refresh()
 
+    # ----- shared by UC4 and UC16 -----
+    @staticmethod
+    def section_label(section_id):
+        return SECTIONS[section_id].name if section_id in SECTIONS else f"Class #{section_id}"
+
+    def toggle_sample_session(self):
+        if self.provider.session == "Connected":
+            self.provider.session = "Disconnected"
+            self.monitor.active = False
+            self.notice.config(text="Sample data session disconnected. Monitoring stopped.")
+        else:
+            self.provider.session = "Connected"
+            self.notice.config(text="Sample data session connected. Start monitoring on the Watchlist tab.")
+        self.refresh()
+
     def stage_opening(self):
         selected = self.watch.selection()
         watched = self.monitor.watched()
@@ -896,11 +929,44 @@ class BeachWatch:
             self.notice.config(text="Start monitoring before staging a seat opening.")
             return
         key = selected[0] if selected else watched[0]
-        if self.status(key) == "Open" or self.provider.staged.get(key) == "Open":
-            self.notice.config(text="This section is already open or has an opening queued.")
+        # UC4 demo: alternate Open/Closed so history shows both directions.
+        target = "Closed" if self.status(key) == "Open" else "Open"
+        self.provider.staged[key] = target
+        self.notice.config(text=f"{target} staged for {self.section_label(key)}. Waiting for the next check.")
+
+    # ----- UC4 -----
+    def view_history(self):
+        selected = self.watch.selection()
+        key = selected[0] if selected else None
+        self.refresh()
+        if key in self.history_keys:
+            self.history_filter.current(self.history_keys.index(key))
+        self.refresh()
+        self.tabs.select(2)
+
+    def refresh_history(self):
+        db = self.monitor.db
+        keys = history_module.history_sections(db, self.monitor.watched())
+        current_key = self.history_keys[self.history_filter.current()] if self.history_filter.current() > 0 else ""
+        self.history_keys = ["", *keys]
+        self.history_filter.config(values=["All sections", *(self.section_label(key) for key in keys)])
+        self.history_filter.current(self.history_keys.index(current_key) if current_key in self.history_keys else 0)
+        selected_key = self.history_keys[self.history_filter.current()]
+        newest = self.history_order.get() != "Oldest first"
+        try:
+            rows = history_module.history_rows(db, selected_key or None, newest_first=newest)
+        except sqlite3.Error as error:
+            self.fill(self.history, [])
+            self.history_status.config(text=f"Could not load availability history: {error}")
             return
-        self.provider.staged[key] = "Open"
-        self.notice.config(text=f"Opening staged for {SECTIONS[key].name}. Waiting for the next check.")
+        self.fill(self.history, ((str(key), (display_time(at), self.section_label(section), before, after))
+                  for key, section, at, before, after in rows))
+        if rows:
+            self.history_status.config(text=f"{len(rows)} recorded change{'s' if len(rows) != 1 else ''} · "
+                                            f"{'newest' if newest else 'oldest'} first")
+        else:
+            self.history_status.config(text=history_module.empty_history_message(
+                self.section_label(selected_key) if selected_key else None))
 
     def expire_session(self):
         self.provider.session = "Expired"
@@ -1097,17 +1163,15 @@ class BeachWatch:
         self.account.config(text=button_label)
         self.expire.config(state="normal" if self.monitor.active else "disabled")
         self.monitor_button.config(text="Stop monitoring" if self.monitor.active else "Start monitoring")
+        self.sample_session_button.config(text="Disconnect sample session" if self.provider.session == "Connected"
+                                          else "Connect sample data session")
         running = "Active" if self.monitor.active else "Stopped"
         watched = self.monitor.watched()
         self.fill(self.watch, ((key, (SECTIONS[key].name, self.status(key), running)) for key in watched if key in SECTIONS))
         self.search()
 
         db = self.monitor.db
-        history = db.execute("select id, section, at, before, after from history order by id desc").fetchall()
-        filter_name = self.history_filter.get()
-        self.fill(self.history, ((str(key), (display_time(at), SECTIONS[section].name, before, after))
-                  for key, section, at, before, after in history
-                  if filter_name in ("All sections", SECTIONS[section].name)))
+        self.refresh_history()
         delivery_rows = [
             (f"test-{index}", (alert.detected_at.strftime("%b %d, %I:%M:%S %p"),
                                f"[Test] {alert.course} · Section {alert.section_number}",
@@ -1134,7 +1198,7 @@ class BeachWatch:
                                 + self.notification_health_text())
         self.channel_label.config(text=self.notifier.channel_status(**self.channel_kwargs()))
         self._update_alarm_button()
-        self.fill(self.checks, ((str(key), (display_time(at), SECTIONS[section].name, error or status))
+        self.fill(self.checks, ((str(key), (display_time(at), self.section_label(section), error or status))
                   for key, section, at, status, error in checks))
 
         if self.auth:
