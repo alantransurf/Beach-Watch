@@ -12,6 +12,7 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 
 from auth_manager import AuthenticationError, MyCSULBAuth
+import notifications
 from notifications import NotificationDispatcher, alert_from_section
 
 
@@ -232,6 +233,25 @@ class BeachWatch:
         self.preferences["notify_email"] = self.preferences.get("notify_email") is True
         self.notify_in_app = self.preferences["notify_in_app"]
         self.notify_email = self.preferences["notify_email"]
+        # UC5 alarm/push switches are device settings saved on this computer.
+        # UC5: the alert email address saved in the BeachWatch account.
+        self.alert_email = ""
+        if auth and hasattr(auth, "get_notification_email"):
+            try:
+                self.alert_email = auth.get_notification_email()
+            except Exception:
+                self.alert_email = ""
+        # UC5: this account's own ntfy topic (created once, saved to the account).
+        self.push_topic = ""
+        if auth and hasattr(auth, "ensure_push_topic"):
+            try:
+                self.push_topic = auth.ensure_push_topic()
+            except Exception:
+                self.push_topic = ""
+                self._topic_error = True
+        local_channels = notifications.load_local_channel_settings()
+        self.notify_alarm = local_channels["notify_alarm"]
+        self.notify_push = local_channels["notify_push"]
         self.selected = None
         self.popups = []
         # UC5 (Sena Matsuzoe): desktop + email alert channels and their results.
@@ -395,6 +415,41 @@ class BeachWatch:
             variable=self.notify_email_var
         )
         self.notify_email_check.grid(row=3, column=0, sticky="w", padx=4)
+        self.notify_alarm_var = tk.BooleanVar(master=self.root, value=self.notify_alarm)
+        self.notify_push_var = tk.BooleanVar(master=self.root, value=self.notify_push)
+        self.notify_alarm_check = ttk.Checkbutton(
+            prefs, text="Persistent audible alarm (rings until you press Stop alarm)",
+            variable=self.notify_alarm_var
+        )
+        self.notify_alarm_check.grid(row=4, column=0, sticky="w", padx=4)
+        self.notify_push_check = ttk.Checkbutton(
+            prefs, text="Mobile push notifications (free ntfy app on your phone)",
+            variable=self.notify_push_var
+        )
+        self.notify_push_check.grid(row=5, column=0, sticky="w", padx=4)
+        ttk.Label(prefs, text="Alarm and push switches are saved on this computer."
+                  ).grid(row=6, column=0, sticky="w", padx=4, pady=(2, 0))
+        email_row = ttk.Frame(prefs)
+        email_row.grid(row=7, column=0, columnspan=2, sticky="w", padx=4, pady=(8, 0))
+        ttk.Label(email_row, text="Send email alerts to").pack(side="left")
+        self.alert_email_var = tk.StringVar(master=self.root, value=self.alert_email)
+        self.alert_email_entry = ttk.Entry(email_row, width=34, textvariable=self.alert_email_var)
+        self.alert_email_entry.pack(side="left", padx=6)
+        ttk.Label(email_row, text="(blank = your account email; saved to your BeachWatch account)"
+                  ).pack(side="left")
+        topic_row = ttk.Frame(prefs)
+        topic_row.grid(row=8, column=0, columnspan=2, sticky="w", padx=4, pady=(8, 0))
+        ttk.Label(topic_row, text="Your phone push topic").pack(side="left")
+        self.push_topic_var = tk.StringVar(
+            master=self.root, value=self.push_topic or ("Could not load - press New topic" if getattr(self, "_topic_error", False)
+                                      else "Sign in to get a topic"))
+        ttk.Entry(topic_row, width=34, textvariable=self.push_topic_var,
+                  state="readonly").pack(side="left", padx=6)
+        ttk.Button(topic_row, text="Copy", command=self.copy_push_topic).pack(side="left")
+        ttk.Button(topic_row, text="New topic", command=self.new_push_topic).pack(side="left", padx=(6, 0))
+        ttk.Label(prefs, text="In the ntfy app tap +, paste this topic and subscribe. "
+                              "It is private to your account; don't share it."
+                  ).grid(row=9, column=0, columnspan=2, sticky="w", padx=4, pady=(2, 0))
 
         # Explicitly hydrate the visible controls from the normalized account
         # preferences. Clear ttk's alternate state to avoid ambiguous blue boxes.
@@ -404,13 +459,16 @@ class BeachWatch:
         self.expire.pack(anchor="w", pady=(4, 12))
         self.checks = self.table(health, ("When", "Section", "Result"), (160, 185, 355))
 
-        alerts = self.tab("Notifications", "Alert deliveries (desktop + email)")
+        alerts = self.tab("Notifications", "Alert deliveries (desktop, alarm, email, push)")
         alert_actions = ttk.Frame(alerts)
         alert_actions.pack(fill="x", pady=(0, 8))
         ttk.Button(
             alert_actions, text="Send test alert for selected watched section",
             command=self.send_test_alert,
         ).pack(side="left")
+        self.stop_alarm_button = ttk.Button(alert_actions, text="Stop alarm",
+                                            command=self.stop_alarm, state="disabled")
+        self.stop_alarm_button.pack(side="left", padx=(8, 0))
         self.channel_label = ttk.Label(alert_actions, text="")
         self.channel_label.pack(side="left", padx=12)
         self.deliveries = self.table(alerts, ("When", "Section", "Change", "Delivery"), (170, 205, 180, 260))
@@ -581,12 +639,16 @@ class BeachWatch:
         self.monitoring_pref_var.set(values["monitoring_enabled"])
         self.notify_app_var.set(values["notify_in_app"])
         self.notify_email_var.set(values["notify_email"])
+        self.notify_alarm_var.set(self.notify_alarm)
+        self.notify_push_var.set(self.notify_push)
         self.interval_var.set(str(values["check_interval_seconds"]))
 
         for widget, enabled in (
             (self.monitoring_pref_check, values["monitoring_enabled"]),
             (self.notify_app_check, values["notify_in_app"]),
             (self.notify_email_check, values["notify_email"]),
+            (self.notify_alarm_check, self.notify_alarm),
+            (self.notify_push_check, self.notify_push),
         ):
             widget.state(["!alternate"])
             widget.state(["selected"] if enabled else ["!selected"])
@@ -595,7 +657,41 @@ class BeachWatch:
         self.interval_spinbox.delete(0, "end")
         self.interval_spinbox.insert(0, str(values["check_interval_seconds"]))
 
+    def save_local_channels(self):
+        """Save the UC5 alarm/push switches on this computer (Sena Matsuzoe)."""
+        saved = notifications.save_local_channel_settings({
+            "notify_alarm": self.notify_alarm_check.instate(["selected"]),
+            "notify_push": self.notify_push_check.instate(["selected"]),
+        })
+        self.notify_alarm = saved["notify_alarm"]
+        self.notify_push = saved["notify_push"]
+        if not self.notify_alarm:
+            self.stop_alarm()
+        return saved
+
+    def save_alert_email(self):
+        """Save the alert address to the BeachWatch account if it changed (UC5)."""
+        wanted = self.alert_email_entry.get().strip()
+        if wanted == self.alert_email:
+            return self.alert_email
+        if not self.auth or not hasattr(self.auth, "save_notification_email"):
+            raise RuntimeError("Sign in to save an alert email address.")
+        self.alert_email = self.auth.save_notification_email(wanted)
+        self.alert_email_var.set(self.alert_email)
+        return self.alert_email
+
     def save_preferences(self):
+        # Email first: a typo stops the save before anything else changes.
+        try:
+            self.save_alert_email()
+        except Exception as error:
+            messagebox.showerror("Could not save alert email", str(error), parent=self.root)
+            return
+        try:
+            self.save_local_channels()
+        except OSError as error:
+            messagebox.showerror("Could not save alarm/push settings", str(error), parent=self.root)
+            return
         # Read the live widget state/value directly, rather than trusting
         # potentially stale Tk variables.
         raw_values = {
@@ -689,6 +785,7 @@ class BeachWatch:
     def sign_out(self):
         if not messagebox.askyesno("Sign out", "Sign out of BeachWatch?", parent=self.root):
             return
+        self.notifier.alarm.shutdown()
         self.mycsulb_auth.close()
         if self.auth:
             self.auth.sign_out()
@@ -814,13 +911,22 @@ class BeachWatch:
         popup.attributes("-topmost", True)
         ttk.Label(popup, text=SECTIONS[section].name, style="Title.TLabel", padding=(16, 14, 16, 4)).pack()
         ttk.Label(popup, text=f"Availability changed from {before} to {after}.", padding=(16, 4, 16, 10)).pack()
-        ttk.Button(popup, text="Dismiss", command=popup.destroy).pack(pady=(0, 12))
+        def dismiss():
+            self.stop_alarm()
+            popup.destroy()
+
+        label = "Stop alarm and dismiss" if self.notifier.alarm.ringing else "Dismiss"
+        ttk.Button(popup, text=label, command=dismiss).pack(pady=(0, 12))
+        popup.protocol("WM_DELETE_WINDOW", dismiss)
         self.root.bell()
         self.popups = [item for item in self.popups if item.winfo_exists()]
         self.popups.append(popup)
 
     # ---- UC5 Multi-Platform Notifications (Sena Matsuzoe) -------------------
     def _account_email(self):
+        """Where email alerts go: the saved alert address, else the login email."""
+        if getattr(self, "alert_email", ""):
+            return self.alert_email
         return (self.auth.user or {}).get("email", "") if self.auth else ""
 
     def deliver_alert(self, section_key, before, after, event_id=None, test=False):
@@ -829,15 +935,24 @@ class BeachWatch:
         alert = alert_from_section(section, before, after)
         desktop_enabled = self.notify_in_app
         email_enabled = self.notify_email
+        alarm_enabled = self.notify_alarm
+        push_enabled = self.notify_push
+        push_topic = self.push_topic
         account_email = self._account_email()
+        user_id = (self.auth.user or {}).get("id") if self.auth else None
 
         def work():
             report = self.notifier.dispatch(
                 alert, desktop_enabled=desktop_enabled, email_enabled=email_enabled,
-                account_email=account_email, force=test,
+                alarm_enabled=alarm_enabled, push_enabled=push_enabled,
+                account_email=account_email, push_topic=push_topic, force=test,
             )
             sync_error = None
             if self.auth and not report.skipped_duplicate:
+                if (self.auth.user or {}).get("id") != user_id:
+                    sync_error = "account changed before saving; not saved"
+                    self.delivery_results.put((event_id, section_key, alert, report, sync_error, test))
+                    return
                 try:
                     self.auth.add_availability_notification(
                         section, before, after, delivery=report.summary(),
@@ -864,7 +979,10 @@ class BeachWatch:
                 self.monitor.mark_delivery(event_id, state)
             if test:
                 self.test_alerts.insert(0, (alert, state))
-            if self.notify_in_app and any(r.channel == "Desktop" for r in report.results):
+            # A ringing alarm always gets a popup, so "Stop alarm" is one click
+            # away even when desktop notifications are off.
+            desktop_shown = self.notify_in_app and any(r.channel == "Desktop" for r in report.results)
+            if not report.skipped_duplicate and (desktop_shown or self.notifier.alarm.ringing):
                 try:
                     self.show_alert(key, alert.before, alert.after)
                 except tk.TclError:
@@ -879,6 +997,7 @@ class BeachWatch:
     def poll_deliveries(self):
         if self._drain_delivery_results():
             self.refresh()
+        self._update_alarm_button()  # the alarm may have hit its safety limit
         self.root.after(400, self.poll_deliveries)
 
     def send_test_alert(self):
@@ -887,8 +1006,8 @@ class BeachWatch:
         if not watched:
             self.notice.config(text="Add a section to your watchlist before sending a test alert.")
             return
-        if not (self.notify_in_app or self.notify_email):
-            self.notice.config(text="Enable desktop or email notifications in System Health first.")
+        if not (self.notify_in_app or self.notify_email or self.notify_alarm or self.notify_push):
+            self.notice.config(text="Enable at least one notification channel in System Health first.")
             return
         selected = self.watch.selection()
         key = selected[0] if selected and selected[0] in SECTIONS else watched[0]
@@ -896,6 +1015,49 @@ class BeachWatch:
         after = "Closed" if before.lower().startswith("open") else "Open"
         self.notice.config(text=f"Sending test alert for {SECTIONS[key].name}…")
         self.deliver_alert(key, before, after, test=True)
+
+    def copy_push_topic(self):
+        if not self.push_topic:
+            self.notice.config(text="Sign in to get your phone push topic.")
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.push_topic)
+        self.notice.config(text="Push topic copied. Paste it into the ntfy app to subscribe.")
+
+    def new_push_topic(self):
+        """Replace this account's topic (e.g. if it was shared by mistake)."""
+        if not self.auth or not hasattr(self.auth, "ensure_push_topic"):
+            self.notice.config(text="Sign in to get your phone push topic.")
+            return
+        if not messagebox.askyesno(
+                "New push topic",
+                "Create a new topic? Your phone will stop getting alerts until you "
+                "subscribe to the new topic in the ntfy app.", parent=self.root):
+            return
+        try:
+            self.push_topic = self.auth.ensure_push_topic(regenerate=True)
+        except Exception as error:
+            messagebox.showerror("Could not create a new topic", str(error), parent=self.root)
+            return
+        self.push_topic_var.set(self.push_topic)
+        self.notice.config(text="New push topic saved to your account. Subscribe to it in the ntfy app.")
+        self.refresh()
+
+    def stop_alarm(self):
+        """Dismiss the persistent audible alarm (UC5)."""
+        if self.notifier.alarm.dismiss():
+            self.notice.config(text="Alarm stopped.")
+        self._update_alarm_button()
+
+    def _update_alarm_button(self):
+        button = getattr(self, "stop_alarm_button", None)
+        if button is not None:
+            button.config(state="normal" if self.notifier.alarm.ringing else "disabled")
+
+    def channel_kwargs(self):
+        return dict(desktop_enabled=self.notify_in_app, email_enabled=self.notify_email,
+                    alarm_enabled=self.notify_alarm, push_enabled=self.notify_push,
+                    account_email=self._account_email(), push_topic=self.push_topic)
 
     def refresh(self):
         self._drain_delivery_results()
@@ -955,9 +1117,8 @@ class BeachWatch:
                                 f"Last success · {display_time(latest_success[0]) if latest_success else 'None yet'}\n"
                                 f"Last failure · {display_time(latest_failure[0]) if latest_failure else 'None yet'}     |     Failed checks · {failures}\n"
                                 + self.notification_health_text())
-        self.channel_label.config(text=self.notifier.channel_status(
-            desktop_enabled=self.notify_in_app, email_enabled=self.notify_email,
-            account_email=self._account_email()))
+        self.channel_label.config(text=self.notifier.channel_status(**self.channel_kwargs()))
+        self._update_alarm_button()
         self.fill(self.checks, ((str(key), (display_time(at), SECTIONS[section].name, error or status))
                   for key, section, at, status, error in checks))
 
@@ -982,9 +1143,7 @@ class BeachWatch:
 
     def notification_health_text(self):
         """UC16 notification health lines (Sena Matsuzoe)."""
-        status = self.notifier.channel_status(
-            desktop_enabled=self.notify_in_app, email_enabled=self.notify_email,
-            account_email=self._account_email())
+        status = self.notifier.channel_status(**self.channel_kwargs())
         ok = self.notifier.last_success
         bad = self.notifier.last_failure
         ok_text = f"{ok[0].strftime('%b %d, %I:%M:%S %p')} ({ok[1]})" if ok else "None yet"
