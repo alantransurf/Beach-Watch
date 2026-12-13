@@ -29,6 +29,13 @@ ACTION_START = "Start monitoring"
 ACTION_RECONNECT = "Reconnect session"
 ACTION_RETRY = "Retry check"
 ACTION_WAIT_NETWORK = "Retry when back online"
+ACTION_CONNECT = "Connect MyCSULB"
+
+# UC1 MyCSULB session states shown on the System Health dashboard.
+MYCSULB_CONNECTED = "Connected"
+MYCSULB_LOGIN = "Login in progress"
+MYCSULB_DISCONNECTED = "Disconnected"
+MYCSULB_EXPIRED = "Expired"
 
 
 class NetworkOffline(Exception):
@@ -59,8 +66,25 @@ def classify_error(error_text):
     return "lookup"
 
 
+def mycsulb_session_state(connected, login_pending=False, was_connected=False):
+    """UC16 <- UC1: the real MyCSULB session state.
+
+    `connected` comes from MyCSULBAuth.is_connected() (the Chromium page is still on
+    the signed-in Student Center). A session that was connected and no longer is has
+    expired (signed out, timed out or the browser closed); one never connected is
+    Disconnected.
+    """
+    if connected:
+        return MYCSULB_CONNECTED
+    if login_pending:
+        return MYCSULB_LOGIN
+    if was_connected:
+        return MYCSULB_EXPIRED
+    return MYCSULB_DISCONNECTED
+
+
 def section_health(db, section_id, *, now=None, interval_seconds=30, monitoring_active=False,
-                   session_state="Connected", online=True):
+                   session_state="Connected", online=True, mycsulb_state=None):
     """Health of one watched section for the System Health table.
 
     Returns a dict with: observed (last successful status or None), last_ok
@@ -79,9 +103,15 @@ def section_health(db, section_id, *, now=None, interval_seconds=30, monitoring_
     result = {"observed": ok[1] if ok else None, "last_ok": ok[0] if ok else None,
               "state": "Current", "detail": "", "action": ACTION_NONE}
 
-    if session_state == "Expired":
-        result.update(state="Session expired", detail="Checks are paused until you reconnect.",
+    if session_state == "Expired" or mycsulb_state == MYCSULB_EXPIRED:
+        result.update(state="Session expired",
+                      detail="MyCSULB session ended. Checks are paused until you reconnect.",
                       action=ACTION_RECONNECT)
+        return result
+    if mycsulb_state in (MYCSULB_DISCONNECTED, MYCSULB_LOGIN):
+        result.update(state="MyCSULB not connected",
+                      detail="Checks run only while your MyCSULB session is connected.",
+                      action=ACTION_CONNECT)
         return result
     if not online:
         result.update(state="Offline", detail="Showing the last known result.",
