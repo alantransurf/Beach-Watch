@@ -447,6 +447,33 @@ class SupabaseAccount:
             token=self._access_token(),
         )
 
+    # ----- UC4 Availability History (stored per user in Supabase) -----
+    def add_availability_history(self, section, before: str, after: str, changed_at: str) -> None:
+        """Save one detected availability change to the user's Supabase history."""
+        token = self._access_token()
+        self._request(
+            "POST", "/rest/v1/availability_history",
+            token=token,
+            payload={
+                "user_id": self.user["id"],
+                "course_section_id": self._resolve_catalog_section_id(section),
+                "class_nbr": str(section.class_number),
+                "previous_status": before,
+                "new_status": after,
+                "changed_at": changed_at,
+            },
+            extra_headers={"Prefer": "return=minimal"},
+        )
+
+    def get_availability_history(self, limit: int = 500) -> list[dict]:
+        user_id = quote(self.user["id"], safe="")
+        return self._request(
+            "GET", "/rest/v1/availability_history?user_id=eq." + user_id +
+            "&select=id,class_nbr,previous_status,new_status,changed_at"
+            "&order=changed_at.desc&limit=" + str(max(1, min(1000, int(limit)))),
+            token=self._access_token(),
+        )
+
     def save_course(self, course_id: int) -> None:
         self._request(
             "POST", "/rest/v1/saved_courses?on_conflict=user_id,course_id",

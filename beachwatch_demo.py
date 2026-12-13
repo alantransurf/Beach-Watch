@@ -6,6 +6,7 @@ import queue
 import re
 import sqlite3
 import threading
+import time
 import tkinter as tk
 from dataclasses import dataclass
 from datetime import datetime
@@ -220,6 +221,18 @@ class BeachWatch:
         # Keep one UC1 browser owner alive for as long as the dashboard is open.
         self.mycsulb_auth = MyCSULBAuth()
         self.mycsulb_login_pending = False
+        # UC16 <- UC1: with live checks, the check session follows the real MyCSULB session.
+        self.session_linked = isinstance(provider, CsulbScheduleProvider)
+        self.mycsulb_was_connected = False
+        self.mycsulb_state = health_module.MYCSULB_DISCONNECTED
+        if self.session_linked:
+            self.provider.session = "Disconnected"
+        # UC4: Supabase is the history record; the local table is the upload queue.
+        self.cloud_history = None
+        self.cloud_history_error = None
+        self.cloud_history_tried = 0.0
+        self.history_uploads = queue.Queue()
+        self.history_upload_running = False
         self.catalog_error = None
         if self.auth:
             try:
@@ -416,11 +429,13 @@ class BeachWatch:
         ttk.Button(actions, text="Remove selected", command=self.remove_watch).pack(side="right")
         # Shared by UC4/UC16: sample-data check session until live MyCSULB lookups (UC2) exist.
         self.sample_session_button = ttk.Button(actions, command=self.toggle_sample_session)
-        self.sample_session_button.pack(side="left")
+        if not isinstance(provider, CsulbScheduleProvider):
+            self.sample_session_button.pack(side="left")
         live = isinstance(self.provider, CsulbScheduleProvider)
         ttk.Label(watch, text=(
-            "Checks read the live CSULB Schedule of Classes (UC2): a green 'Seats available' dot is Open, "
-            "a blank cell is Closed. Start monitoring to check watched sections automatically."
+            "Checks read the live CSULB Schedule of Classes (UC2) while your MyCSULB session is connected: "
+            "a green 'Seats available' dot is Open, a blank cell is Closed. Connect MyCSULB, then start "
+            "monitoring to check watched sections automatically."
         ) if live else (
             "Checks use sample data. Connect the sample data session, start monitoring, then stage a status "
             "change to see it on the next check."
@@ -443,6 +458,7 @@ class BeachWatch:
         self.history_order.current(0)
         self.history_order.pack(side="left")
         self.history_order.bind("<<ComboboxSelected>>", lambda event: self.refresh())
+        self.tabs.bind("<<NotebookTabChanged>>", self._on_tab_changed, add="+")
         self.history_status = ttk.Label(history, text="", padding=(0, 0, 0, 8))
         self.history_status.pack(anchor="w")
         self.history = self.table(history, ("When", "Section", "Previous", "New"), (175, 260, 110, 110))
@@ -882,6 +898,7 @@ class BeachWatch:
         if self.mycsulb_auth.is_connected():
             self.mycsulb_auth.close()
             self.mycsulb_login_pending = False
+            self.mycsulb_was_connected = False  # the user disconnected on purpose; not an expiry
             self.notice.config(text="MyCSULB disconnected. The browser session was closed.")
             self.refresh()
             return
@@ -934,7 +951,9 @@ class BeachWatch:
             self.monitor.active = False
             self.notice.config(text="Monitoring stopped.")
         elif self.provider.session != "Connected" or not self.monitor.watched():
-            self.notice.config(text="Connect the check session and add a section before starting monitoring.")
+            self.notice.config(text=(
+                "Connect MyCSULB and add a section before starting monitoring." if self.session_linked
+                else "Connect the check session and add a section before starting monitoring."))
         else:
             self.monitor.active = True
             self.notice.config(text="Monitoring started. Stage a seat opening to see an alert on the next check.")
@@ -994,37 +1013,151 @@ class BeachWatch:
         self.refresh()
         self.tabs.select(2)
 
+    def _on_tab_changed(self, _event=None):
+        try:
+            if self.tabs.index(self.tabs.select()) == 2:
+                self.cloud_history, self.cloud_history_tried = None, 0.0  # reload when History opens
+                self.refresh_history()
+        except tk.TclError:
+            pass
+
+    def load_cloud_history(self):
+        """UC4: read this user's availability history from Supabase."""
+        if not self.auth:
+            return None
+        if self.cloud_history is None and time.monotonic() - self.cloud_history_tried > 30:
+            self.cloud_history_tried = time.monotonic()
+            try:
+                self.cloud_history = self.auth.get_availability_history()
+                self.cloud_history_error = None
+            except Exception as error:
+                self.cloud_history = None
+                self.cloud_history_error = str(error)
+        return self.cloud_history
+
+    def upload_history(self):
+        """UC4: upload new local history rows to Supabase in the background."""
+        if not self.auth or self.history_upload_running:
+            return
+        db = self.monitor.db
+        rows = [row for row in history_module.unsynced_rows(db) if row[1] in SECTIONS]
+        if not rows:
+            return
+        self.history_upload_running = True
+        auth, sections = self.auth, {row[1]: SECTIONS[row[1]] for row in rows}
+
+        def work():
+            for history_id, section, at, before, after in rows:
+                try:
+                    auth.add_availability_history(sections[section], before, after, at)
+                    self.history_uploads.put((history_id, None))
+                except Exception as error:
+                    self.history_uploads.put((history_id, str(error)))
+                    break
+            self.history_uploads.put(None)
+
+        threading.Thread(target=work, name="beachwatch-history-upload", daemon=True).start()
+
+    def _drain_history_uploads(self):
+        while True:
+            try:
+                item = self.history_uploads.get_nowait()
+            except queue.Empty:
+                return
+            if item is None:
+                self.history_upload_running = False
+                continue
+            history_id, error = item
+            if error:
+                self.cloud_history_error = error
+            else:
+                history_module.mark_synced(self.monitor.db, history_id,
+                                           datetime.now().astimezone().isoformat(timespec="seconds"))
+                self.cloud_history, self.cloud_history_tried = None, 0.0  # new row in Supabase; reload
+
     def refresh_history(self):
         db = self.monitor.db
+        cloud = self.load_cloud_history() if self.auth else None
         keys = history_module.history_sections(db, self.monitor.watched())
+        for record in cloud or []:
+            class_number = str(record.get("class_nbr") or "")
+            if class_number and class_number not in keys:
+                keys.append(class_number)
         current_key = self.history_keys[self.history_filter.current()] if self.history_filter.current() > 0 else ""
         self.history_keys = ["", *keys]
         self.history_filter.config(values=["All sections", *(self.section_label(key) for key in keys)])
         self.history_filter.current(self.history_keys.index(current_key) if current_key in self.history_keys else 0)
         selected_key = self.history_keys[self.history_filter.current()]
         newest = self.history_order.get() != "Oldest first"
+        source = ""
         try:
-            rows = history_module.history_rows(db, selected_key or None, newest_first=newest)
+            if cloud is not None:
+                rows = history_module.cloud_history_rows(cloud, selected_key or None, newest_first=newest)
+                source = " · saved in your BeachWatch account (Supabase)"
+            else:
+                rows = history_module.history_rows(db, selected_key or None, newest_first=newest)
+                if self.auth:
+                    source = (" · Supabase history unavailable, showing this computer's copy"
+                              f" ({self.cloud_history_error})" if self.cloud_history_error else "")
         except sqlite3.Error as error:
             self.fill(self.history, [])
             self.history_status.config(text=f"Could not load availability history: {error}")
             return
-        self.fill(self.history, ((str(key), (display_time(at), self.section_label(section), before, after))
+        self.fill(self.history, (("h" + str(key), (display_time(at), self.section_label(section), before, after))
                   for key, section, at, before, after in rows))
         if rows:
             self.history_status.config(text=f"{len(rows)} recorded change{'s' if len(rows) != 1 else ''} · "
-                                            f"{'newest' if newest else 'oldest'} first")
+                                            f"{'newest' if newest else 'oldest'} first{source}")
         else:
             self.history_status.config(text=history_module.empty_history_message(
                 self.section_label(selected_key) if selected_key else None))
 
     def expire_session(self):
+        if self.session_linked and self.mycsulb_auth.is_connected():
+            # UC16 <- UC1: close the real browser session; the next sync reports it as expired.
+            self.mycsulb_auth.close()
+            self.sync_mycsulb_session()
+            self.refresh()
+            return
         self.provider.session = "Expired"
         self.run_check()
         self.refresh()
 
     # ----- UC16 -----
+    def sync_mycsulb_session(self):
+        """UC16 <- UC1: follow the real MyCSULB session and stop checks when it ends."""
+        connected = self.mycsulb_auth.is_connected()
+        state = health_module.mycsulb_session_state(
+            connected, self.mycsulb_login_pending and self.mycsulb_auth.context is not None,
+            self.mycsulb_was_connected)
+        if connected:
+            self.mycsulb_was_connected = True
+        previous, self.mycsulb_state = self.mycsulb_state, state
+        if not self.session_linked:
+            return state
+        if state == health_module.MYCSULB_CONNECTED:
+            if self.provider.session != "Connected":
+                self.provider.session = "Connected"
+        elif state == health_module.MYCSULB_EXPIRED:
+            self.provider.session = "Expired"
+            if self.monitor.active:
+                self.monitor.check()  # records "session expired" per section and stops monitoring
+            if previous != state:
+                self.notice.config(text="Your MyCSULB session ended. Monitoring is paused; "
+                                        "reconnect MyCSULB on the System Health tab to resume.")
+        else:
+            self.provider.session = "Disconnected"
+            self.monitor.active = False
+        return state
+
     def reconnect_session(self):
+        if self.session_linked:
+            if not self.mycsulb_auth.is_connected():
+                self.toggle_mycsulb()
+                self.notice.config(text="Sign in to MyCSULB in the Chromium window, then click "
+                                        "'Click After Login Into MyCSULB'. Monitoring resumes after that.")
+                return
+            self.sync_mycsulb_session()
         self.provider.session = "Connected"
         if self.monitor.watched():
             self.monitor.active = True
@@ -1077,10 +1210,10 @@ class BeachWatch:
             self.notice.config(text="Add a section to your watchlist first.")
             return
         action = self.section_health_info(key)["action"]
-        if action == health_module.ACTION_RECONNECT:
+        if action in (health_module.ACTION_RECONNECT, health_module.ACTION_CONNECT):
             self.reconnect_session()
         elif action == health_module.ACTION_START:
-            if self.provider.session != "Connected":
+            if self.provider.session != "Connected" and not self.session_linked:
                 self.provider.session = "Connected"
             if not self.monitor.active:
                 self.toggle_monitor()
@@ -1105,6 +1238,7 @@ class BeachWatch:
             monitoring_active=self.monitor.active,
             session_state=self.provider.session,
             online=self.connectivity.is_online,
+            mycsulb_state=self.mycsulb_state if self.session_linked else None,
         )
 
     def refresh_section_health(self):
@@ -1121,7 +1255,10 @@ class BeachWatch:
         self.network_button.config(text="Restore network" if self.connectivity.simulated_offline
                                    else "Simulate network loss")
         counts = health_module.summarize(healths)
-        return (f"Check session ({self.check_source_name()}) · {self.provider.session}     |     "
+        session_text = (f"MyCSULB session · {self.mycsulb_state}     |     Live checks · {self.check_source_name()}"
+                        if self.session_linked
+                        else f"Check session ({self.check_source_name()}) · {self.provider.session}")
+        return (f"{session_text}     |     "
                 f"Network · {self.connectivity.label()}     |     "
                 f"Current · {counts['Current']}   Stale · {counts['Stale']}   Failing · {counts['Failing']}")
 
@@ -1132,6 +1269,7 @@ class BeachWatch:
 
     def tick(self):
         self.connectivity.check_async()
+        self.sync_mycsulb_session()
         self.provider.offline = not self.connectivity.is_online
         if self.monitor.active:
             self.run_check()
@@ -1296,6 +1434,9 @@ class BeachWatch:
 
     def refresh(self):
         self._drain_delivery_results()
+        self._drain_history_uploads()
+        self.sync_mycsulb_session()
+        self.upload_history()
         for event_id, section, before, after in self.monitor.pending():
             if section not in SECTIONS:
                 self.monitor.mark_delivery(event_id, "Failed · section not in catalog")

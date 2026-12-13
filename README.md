@@ -33,3 +33,13 @@ periodically (the "as of" time in its header), so checks are near-live, not real
 Failed lookups (page unreachable, class not found) are saved as failed checks and retried;
 they are never recorded as status changes. Set `BEACHWATCH_DATA_SOURCE=demo` to use the
 sample-data provider instead. Tests: `python -m unittest test_live_monitoring`.
+
+## Session link (UC16 ↔ UC1) and history in Supabase (UC4)
+- With live checks, monitoring runs only while the MyCSULB session from UC1 is connected. If that
+  session ends (signed out, timed out or the browser closed), System Health shows **Session expired**,
+  monitoring stops and the recovery action reopens the MyCSULB login. A user's own Disconnect is not an expiry.
+- Every detected availability change is uploaded to the signed-in user's Supabase
+  `availability_history` table, and the History tab reads it from there. The local SQLite copy is only an
+  upload queue, so changes found while offline are uploaded later.
+- One-time database setup: run `supabase/migrations/20261213_availability_history.sql` in the Supabase SQL
+  editor (creates the table with row-level security so each user sees only their own history).
