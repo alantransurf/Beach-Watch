@@ -133,7 +133,7 @@ class Monitor:
                 with self.db:
                     self.db.execute(
                         "insert into checks (section, at, error) values (?, ?, ?)",
-                        (section_id, at, f"{type(error).__name__}: {error}"),
+                        (section_id, at, str(error) or type(error).__name__),
                     )
                 continue
 

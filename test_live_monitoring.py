@@ -109,6 +109,17 @@ class ProviderTests(unittest.TestCase):
         with self.assertRaises(SectionNotFound):
             self.make(error).availability("7190")
 
+    def test_health_switches(self):
+        provider = self.make()
+        provider.failing.add("7190")
+        with self.assertRaises(SectionNotFound):
+            provider.availability("7190")
+        provider.offline = True
+        with self.assertRaises(ScheduleUnavailable) as caught:
+            provider.availability("7994")
+        self.assertTrue(str(caught.exception).startswith("Network offline"))
+        self.assertEqual(self.calls, [], "no request is sent while offline")
+
     def test_expired_session(self):
         provider = self.make()
         provider.session = "Expired"
@@ -149,7 +160,7 @@ class MonitorWithLiveProviderTests(unittest.TestCase):
         self.monitor.check()
         errors = self.db.execute("select section, error from checks where error is not null").fetchall()
         self.assertEqual(len(errors), 2)
-        self.assertIn("ScheduleUnavailable", errors[0][1])
+        self.assertIn("unreachable", errors[0][1])
         self.assertTrue(self.monitor.active, "monitoring keeps retrying after a network failure")
         self.fail[0] = None
         self.monitor.check()
@@ -161,7 +172,7 @@ class MonitorWithLiveProviderTests(unittest.TestCase):
         self.assertEqual(self.monitor.latest("7190"), ("Open",))
         self.assertEqual(self.monitor.latest("7994"), ("Closed",))
         error = self.db.execute("select error from checks where section = '55555'").fetchone()[0]
-        self.assertIn("SectionNotFound", error)
+        self.assertIn("not found", error)
 
     def test_session_expired_stops_monitoring(self):
         self.provider.session = "Expired"
