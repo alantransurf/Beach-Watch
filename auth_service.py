@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+import re
+import secrets
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote
@@ -356,6 +358,58 @@ class SupabaseAccount:
                 "The settings were NOT confirmed as saved."
             )
         return saved
+
+    # ---- UC5 alert email address (Sena Matsuzoe) -----------------------------
+    EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+    def get_notification_email(self) -> str:
+        """The address the student chose for email alerts ('' = use account email).
+
+        Stored in the account's Supabase Auth user metadata, so it follows the
+        BeachWatch account to any computer without a database schema change.
+        """
+        if not self.user:
+            return ""
+        return str((self.user.get("user_metadata") or {}).get("notification_email") or "")
+
+    def _save_user_metadata(self, key: str, value: str) -> str:
+        """Write one value to the account's user metadata and verify it by reading back."""
+        token = self._access_token()
+        updated = self._request("PUT", "/auth/v1/user", token=token,
+                                payload={"data": {key: value}})
+        fresh = self._request("GET", "/auth/v1/user", token=token)
+        self.user = fresh or updated or self.user
+        saved = str((self.user.get("user_metadata") or {}).get(key) or "")
+        if saved != value:
+            raise BeachWatchAuthError(
+                f"Verification failed for {key}: sent '{value}', Supabase has '{saved}'.")
+        return saved
+
+    def save_notification_email(self, address: str) -> str:
+        """Save (or clear with '') the alert email, then read it back from Supabase."""
+        address = (address or "").strip()
+        if address and (len(address) > 254 or not self.EMAIL_PATTERN.match(address)):
+            raise BeachWatchAuthError(f"'{address}' is not a valid email address.")
+        return self._save_user_metadata("notification_email", address)
+
+    def get_push_topic(self) -> str:
+        """This account's own ntfy topic ('' if none yet)."""
+        if not self.user:
+            return ""
+        return str((self.user.get("user_metadata") or {}).get("push_topic") or "")
+
+    def ensure_push_topic(self, regenerate: bool = False) -> str:
+        """Give the account a private, random ntfy topic (once) and save it.
+
+        Every BeachWatch account gets a different topic, so one student's
+        alerts never reach another student's phone. regenerate=True replaces
+        it (for example if the name was shared by mistake).
+        """
+        current = self.get_push_topic()
+        if current and not regenerate:
+            return current
+        topic = "beachwatch-" + secrets.token_hex(10)  # 80 random bits
+        return self._save_user_metadata("push_topic", topic)
 
     def add_availability_notification(self, section, before: str, after: str,
                                       delivery: str = "", title_prefix: str = "") -> None:
