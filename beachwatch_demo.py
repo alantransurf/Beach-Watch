@@ -417,10 +417,14 @@ class BeachWatch:
         # Shared by UC4/UC16: sample-data check session until live MyCSULB lookups (UC2) exist.
         self.sample_session_button = ttk.Button(actions, command=self.toggle_sample_session)
         self.sample_session_button.pack(side="left")
-        ttk.Label(watch, text="Checks use sample data until live MyCSULB lookups (UC2) are connected. "
-                              "Connect the sample data session, start monitoring, then stage a status change "
-                              "to see it on the next check.",
-                  wraplength=650, padding=(0, 12)).pack(anchor="w")
+        live = isinstance(self.provider, CsulbScheduleProvider)
+        ttk.Label(watch, text=(
+            "Checks read the live CSULB Schedule of Classes (UC2): a green 'Seats available' dot is Open, "
+            "a blank cell is Closed. Start monitoring to check watched sections automatically."
+        ) if live else (
+            "Checks use sample data. Connect the sample data session, start monitoring, then stage a status "
+            "change to see it on the next check."
+        ), wraplength=650, padding=(0, 12)).pack(anchor="w")
 
         history = self.tab("History", "Availability changes")
         history_controls = ttk.Frame(history)
@@ -930,7 +934,7 @@ class BeachWatch:
             self.monitor.active = False
             self.notice.config(text="Monitoring stopped.")
         elif self.provider.session != "Connected" or not self.monitor.watched():
-            self.notice.config(text="Connect the demo account and add a section before starting monitoring.")
+            self.notice.config(text="Connect the check session and add a section before starting monitoring.")
         else:
             self.monitor.active = True
             self.notice.config(text="Monitoring started. Stage a seat opening to see an alert on the next check.")
@@ -954,14 +958,18 @@ class BeachWatch:
     def section_label(section_id):
         return SECTIONS[section_id].name if section_id in SECTIONS else f"Class #{section_id}"
 
+    def check_source_name(self):
+        """UC2: name of the data source the monitor checks against."""
+        return getattr(self.provider, "source_name", "Sample data")
+
     def toggle_sample_session(self):
         if self.provider.session == "Connected":
             self.provider.session = "Disconnected"
             self.monitor.active = False
-            self.notice.config(text="Sample data session disconnected. Monitoring stopped.")
+            self.notice.config(text=f"{self.check_source_name()} checks paused. Monitoring stopped.")
         else:
             self.provider.session = "Connected"
-            self.notice.config(text="Sample data session connected. Start monitoring on the Watchlist tab.")
+            self.notice.config(text=f"{self.check_source_name()} checks connected. Start monitoring on the Watchlist tab.")
         self.refresh()
 
     def stage_opening(self):
@@ -1113,14 +1121,14 @@ class BeachWatch:
         self.network_button.config(text="Restore network" if self.connectivity.simulated_offline
                                    else "Simulate network loss")
         counts = health_module.summarize(healths)
-        return (f"Check session (sample data) · {self.provider.session}     |     "
+        return (f"Check session ({self.check_source_name()}) · {self.provider.session}     |     "
                 f"Network · {self.connectivity.label()}     |     "
                 f"Current · {counts['Current']}   Stale · {counts['Stale']}   Failing · {counts['Failing']}")
 
     def run_check(self):
         self.monitor.check()
         if self.provider.session == "Expired":
-            self.notice.config(text="Demo session expired. Reconnect, then start monitoring again.")
+            self.notice.config(text="Check session expired. Reconnect, then start monitoring again.")
 
     def tick(self):
         self.connectivity.check_async()
@@ -1309,8 +1317,12 @@ class BeachWatch:
         self.account.config(text=button_label)
         self.expire.config(state="normal" if self.monitor.active else "disabled")
         self.monitor_button.config(text="Stop monitoring" if self.monitor.active else "Start monitoring")
-        self.sample_session_button.config(text="Disconnect sample session" if self.provider.session == "Connected"
-                                          else "Connect sample data session")
+        if isinstance(self.provider, CsulbScheduleProvider):
+            self.sample_session_button.config(text="Pause live checks" if self.provider.session == "Connected"
+                                              else "Resume live checks")
+        else:
+            self.sample_session_button.config(text="Disconnect sample session" if self.provider.session == "Connected"
+                                              else "Connect sample data session")
         running = "Active" if self.monitor.active else "Stopped"
         watched = self.monitor.watched()
         self.fill(self.watch, ((key, (SECTIONS[key].name, self.status(key), running)) for key in watched if key in SECTIONS))
