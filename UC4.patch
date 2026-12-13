@@ -1,0 +1,388 @@
+ availability_history.py |  36 +++++++++
+ beachwatch_demo.py      |  94 ++++++++++++++++++----
+ test_history.py         | 173 ++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 288 insertions(+), 15 deletions(-)
+ create mode 100644 availability_history.py
+ create mode 100644 test_history.py
+
+diff --git a/availability_history.py b/availability_history.py
+new file mode 100644
+index 0000000..0ea95dd
+--- /dev/null
++++ b/availability_history.py
+@@ -0,0 +1,36 @@
++"""UC4 Availability History.
++
++SRS FR-04: every detected availability change is stored with the section,
++previous status, new status and detection time (Monitor.check writes it to the
++local `history` table). A student can list one section's changes in
++chronological order, newest or oldest first. Failed checks are never recorded
++as changes.
++"""
++from __future__ import annotations
++
++
++def history_rows(db, section_id=None, newest_first=True):
++    """Stored availability changes, optionally for one section, in time order."""
++    order = "desc" if newest_first else "asc"
++    sql = "select id, section, at, before, after from history"
++    params: tuple = ()
++    if section_id:
++        sql += " where section = ?"
++        params = (section_id,)
++    sql += f" order by at {order}, id {order}"
++    return db.execute(sql, params).fetchall()
++
++
++def history_sections(db, watched):
++    """Sections offered in the History filter: watched ones, then any with history."""
++    sections = list(watched)
++    for (section_id,) in db.execute("select distinct section from history order by section"):
++        if section_id not in sections:
++            sections.append(section_id)
++    return sections
++
++
++def empty_history_message(section_label=None):
++    if section_label:
++        return f"No availability changes have been recorded for {section_label} yet."
++    return "No availability changes have been recorded yet."
+diff --git a/beachwatch_demo.py b/beachwatch_demo.py
+index a5d7680..7a38297 100644
+--- a/beachwatch_demo.py
++++ b/beachwatch_demo.py
+@@ -13,6 +13,7 @@ from tkinter import messagebox, ttk
+ 
+ from auth_manager import AuthenticationError, MyCSULBAuth
+ import notifications
++import availability_history as history_module
+ from notifications import NotificationDispatcher, alert_from_section
+ 
+ 
+@@ -369,21 +370,38 @@ class BeachWatch:
+         actions.pack(fill="x", pady=(12, 0))
+         self.monitor_button = ttk.Button(actions, command=self.toggle_monitor)
+         self.monitor_button.pack(side="left")
+-        ttk.Button(actions, text="Stage seat opening", command=self.stage_opening).pack(side="left", padx=8)
++        ttk.Button(actions, text="Stage status change", command=self.stage_opening).pack(side="left", padx=8)
++        # UC4: shortcut from a watched section to its history.
++        ttk.Button(actions, text="View history", command=self.view_history).pack(side="right", padx=8)
+         ttk.Button(actions, text="Remove selected", command=self.remove_watch).pack(side="right")
+-        ttk.Label(watch, text="While active, checks run every 3 seconds. Staging an opening changes the next simulated result.",
++        # Shared by UC4/UC16: sample-data check session until live MyCSULB lookups (UC2) exist.
++        self.sample_session_button = ttk.Button(actions, command=self.toggle_sample_session)
++        self.sample_session_button.pack(side="left")
++        ttk.Label(watch, text="Checks use sample data until live MyCSULB lookups (UC2) are connected. "
++                              "Connect the sample data session, start monitoring, then stage a status change "
++                              "to see it on the next check.",
+                   wraplength=650, padding=(0, 12)).pack(anchor="w")
+ 
+         history = self.tab("History", "Availability changes")
+         history_controls = ttk.Frame(history)
+         history_controls.pack(fill="x", pady=(0, 12))
+         ttk.Label(history_controls, text="Section").pack(side="left", padx=(0, 10))
+-        self.history_filter = ttk.Combobox(history_controls, state="readonly", width=30,
+-                                           values=["All sections", *(section.name for section in SECTIONS.values())])
++        # UC4: filter by watched section, choose the order, explain empty/error states.
++        self.history_keys = [""]
++        self.history_filter = ttk.Combobox(history_controls, state="readonly", width=34,
++                                           values=["All sections"])
+         self.history_filter.current(0)
+         self.history_filter.pack(side="left")
+         self.history_filter.bind("<<ComboboxSelected>>", lambda event: self.refresh())
+-        self.history = self.table(history, ("When", "Section", "Previous", "New"), (175, 230, 95, 95))
++        ttk.Label(history_controls, text="Order").pack(side="left", padx=(16, 8))
++        self.history_order = ttk.Combobox(history_controls, state="readonly", width=14,
++                                          values=["Newest first", "Oldest first"])
++        self.history_order.current(0)
++        self.history_order.pack(side="left")
++        self.history_order.bind("<<ComboboxSelected>>", lambda event: self.refresh())
++        self.history_status = ttk.Label(history, text="", padding=(0, 0, 0, 8))
++        self.history_status.pack(anchor="w")
++        self.history = self.table(history, ("When", "Section", "Previous", "New"), (175, 260, 110, 110))
+ 
+         health = self.tab("System Health", "Monitoring health")
+         self.health = ttk.Label(health, style="Status.TLabel", justify="left")
+@@ -874,6 +892,21 @@ class BeachWatch:
+                 self.notice.config(text=f"Monitoring state changed locally; cloud preference save failed: {error}")
+         self.refresh()
+ 
++    # ----- shared by UC4 and UC16 -----
++    @staticmethod
++    def section_label(section_id):
++        return SECTIONS[section_id].name if section_id in SECTIONS else f"Class #{section_id}"
++
++    def toggle_sample_session(self):
++        if self.provider.session == "Connected":
++            self.provider.session = "Disconnected"
++            self.monitor.active = False
++            self.notice.config(text="Sample data session disconnected. Monitoring stopped.")
++        else:
++            self.provider.session = "Connected"
++            self.notice.config(text="Sample data session connected. Start monitoring on the Watchlist tab.")
++        self.refresh()
++
+     def stage_opening(self):
+         selected = self.watch.selection()
+         watched = self.monitor.watched()
+@@ -881,11 +914,44 @@ class BeachWatch:
+             self.notice.config(text="Start monitoring before staging a seat opening.")
+             return
+         key = selected[0] if selected else watched[0]
+-        if self.status(key) == "Open" or self.provider.staged.get(key) == "Open":
+-            self.notice.config(text="This section is already open or has an opening queued.")
++        # UC4 demo: alternate Open/Closed so history shows both directions.
++        target = "Closed" if self.status(key) == "Open" else "Open"
++        self.provider.staged[key] = target
++        self.notice.config(text=f"{target} staged for {self.section_label(key)}. Waiting for the next check.")
++
++    # ----- UC4 -----
++    def view_history(self):
++        selected = self.watch.selection()
++        key = selected[0] if selected else None
++        self.refresh()
++        if key in self.history_keys:
++            self.history_filter.current(self.history_keys.index(key))
++        self.refresh()
++        self.tabs.select(2)
++
++    def refresh_history(self):
++        db = self.monitor.db
++        keys = history_module.history_sections(db, self.monitor.watched())
++        current_key = self.history_keys[self.history_filter.current()] if self.history_filter.current() > 0 else ""
++        self.history_keys = ["", *keys]
++        self.history_filter.config(values=["All sections", *(self.section_label(key) for key in keys)])
++        self.history_filter.current(self.history_keys.index(current_key) if current_key in self.history_keys else 0)
++        selected_key = self.history_keys[self.history_filter.current()]
++        newest = self.history_order.get() != "Oldest first"
++        try:
++            rows = history_module.history_rows(db, selected_key or None, newest_first=newest)
++        except sqlite3.Error as error:
++            self.fill(self.history, [])
++            self.history_status.config(text=f"Could not load availability history: {error}")
+             return
+-        self.provider.staged[key] = "Open"
+-        self.notice.config(text=f"Opening staged for {SECTIONS[key].name}. Waiting for the next check.")
++        self.fill(self.history, ((str(key), (display_time(at), self.section_label(section), before, after))
++                  for key, section, at, before, after in rows))
++        if rows:
++            self.history_status.config(text=f"{len(rows)} recorded change{'s' if len(rows) != 1 else ''} · "
++                                            f"{'newest' if newest else 'oldest'} first")
++        else:
++            self.history_status.config(text=history_module.empty_history_message(
++                self.section_label(selected_key) if selected_key else None))
+ 
+     def expire_session(self):
+         self.provider.session = "Expired"
+@@ -1082,17 +1148,15 @@ class BeachWatch:
+         self.account.config(text=button_label)
+         self.expire.config(state="normal" if self.monitor.active else "disabled")
+         self.monitor_button.config(text="Stop monitoring" if self.monitor.active else "Start monitoring")
++        self.sample_session_button.config(text="Disconnect sample session" if self.provider.session == "Connected"
++                                          else "Connect sample data session")
+         running = "Active" if self.monitor.active else "Stopped"
+         watched = self.monitor.watched()
+         self.fill(self.watch, ((key, (SECTIONS[key].name, self.status(key), running)) for key in watched if key in SECTIONS))
+         self.search()
+ 
+         db = self.monitor.db
+-        history = db.execute("select id, section, at, before, after from history order by id desc").fetchall()
+-        filter_name = self.history_filter.get()
+-        self.fill(self.history, ((str(key), (display_time(at), SECTIONS[section].name, before, after))
+-                  for key, section, at, before, after in history
+-                  if filter_name in ("All sections", SECTIONS[section].name)))
++        self.refresh_history()
+         delivery_rows = [
+             (f"test-{index}", (alert.detected_at.strftime("%b %d, %I:%M:%S %p"),
+                                f"[Test] {alert.course} · Section {alert.section_number}",
+@@ -1119,7 +1183,7 @@ class BeachWatch:
+                                 + self.notification_health_text())
+         self.channel_label.config(text=self.notifier.channel_status(**self.channel_kwargs()))
+         self._update_alarm_button()
+-        self.fill(self.checks, ((str(key), (display_time(at), SECTIONS[section].name, error or status))
++        self.fill(self.checks, ((str(key), (display_time(at), self.section_label(section), error or status))
+                   for key, section, at, status, error in checks))
+ 
+         if self.auth:
+diff --git a/test_history.py b/test_history.py
+new file mode 100644
+index 0000000..a4b0307
+--- /dev/null
++++ b/test_history.py
+@@ -0,0 +1,173 @@
++"""Tests for UC4 Availability History.
++
++Run: python -m unittest test_history
++"""
++import sqlite3
++import tempfile
++import tkinter as tk
++import unittest
++from datetime import datetime
++from pathlib import Path
++from unittest import mock
++
++import availability_history as ah
++import notifications
++from test_notifications import FakeAccount, FakeAlarm, FakeDesktop, FakeEmail, FakePush
++from notifications import NotificationDispatcher
++
++
++def make_monitor():
++    import beachwatch_demo as app
++    app.SECTIONS.clear()
++    app.SECTIONS.update({
++        "4321": app.Section("ACCT 300B", "Intermediate Accounting", "03", "4321", "", "Closed"),
++        "4322": app.Section("CECS 323", "Database Fundamentals", "04", "4322", "", "Open"),
++    })
++    provider = app.DemoProvider()
++    provider.session = "Connected"
++    monitor = app.Monitor(sqlite3.connect(":memory:"), provider)
++    return app, provider, monitor
++
++
++class HistoryTests(unittest.TestCase):
++    def setUp(self):
++        self.app, self.provider, self.monitor = make_monitor()
++        self.monitor.watch("4321")
++
++    def tearDown(self):
++        self.monitor.db.close()
++
++    def test_change_is_stored_with_previous_new_and_time(self):
++        self.monitor.check()
++        self.provider.staged["4321"] = "Open"
++        self.monitor.check()
++        rows = ah.history_rows(self.monitor.db, "4321")
++        self.assertEqual(len(rows), 1)
++        _, section, at, before, after = rows[0]
++        self.assertEqual((section, before, after), ("4321", "Closed", "Open"))
++        self.assertIsNotNone(datetime.fromisoformat(at))
++
++    def test_no_change_means_no_history(self):
++        self.monitor.check()
++        self.monitor.check()
++        self.assertEqual(ah.history_rows(self.monitor.db), [])
++
++    def test_order_newest_and_oldest_first(self):
++        db = self.monitor.db
++        db.executemany("insert into history (section, at, before, after) values (?, ?, ?, ?)", [
++            ("4321", "2026-12-12T10:00:00-08:00", "Closed", "Open"),
++            ("4321", "2026-12-12T11:00:00-08:00", "Open", "Closed"),
++            ("4322", "2026-12-12T12:00:00-08:00", "Open", "Waitlist"),
++        ])
++        newest = ah.history_rows(db, "4321", newest_first=True)
++        oldest = ah.history_rows(db, "4321", newest_first=False)
++        self.assertEqual([r[4] for r in newest], ["Closed", "Open"])
++        self.assertEqual([r[4] for r in oldest], ["Open", "Closed"])
++        self.assertEqual(len(ah.history_rows(db)), 3)
++
++    def test_failed_check_is_not_recorded_as_change(self):
++        self.monitor.check()
++        self.provider.session = "Expired"
++        self.monitor.check()
++        self.provider.session = "Connected"
++        self.monitor.check()
++        self.assertEqual(ah.history_rows(self.monitor.db), [])
++
++    def test_filter_lists_watched_then_sections_with_history(self):
++        self.monitor.db.execute("insert into history (section, at, before, after) values "
++                                "('9999', '2026-12-12T10:00:00', 'Closed', 'Open')")
++        self.assertEqual(ah.history_sections(self.monitor.db, ["4321"]), ["4321", "9999"])
++
++    def test_empty_message(self):
++        self.assertIn("No availability changes", ah.empty_history_message("CECS 323 · Section 04"))
++        self.assertIn("CECS 323", ah.empty_history_message("CECS 323 · Section 04"))
++
++
++class HistoryDashboardTests(unittest.TestCase):
++    """The real Tk dashboard with fake account/notifiers (no network, no popups)."""
++
++    def setUp(self):
++        import beachwatch_demo as app
++        self.app = app
++        try:
++            self.root = tk.Tk()
++        except tk.TclError as error:  # pragma: no cover
++            self.skipTest(f"Tk unavailable: {error}")
++        self.root.withdraw()
++        self.tmp = tempfile.TemporaryDirectory()
++        patcher = mock.patch.object(notifications, "LOCAL_SETTINGS_PATH",
++                                    Path(self.tmp.name) / "notification_settings.json")
++        patcher.start()
++        self.addCleanup(patcher.stop)
++        self.addCleanup(self.tmp.cleanup)
++        try:  # UC16 adds a connectivity probe; keep tests offline when it exists
++            import monitoring_health
++            conn_patch = mock.patch.object(monitoring_health.ConnectivityMonitor, "_socket_probe", lambda self: True)
++            conn_patch.start()
++            self.addCleanup(conn_patch.stop)
++        except ImportError:
++            pass
++        self.provider = app.DemoProvider()
++        self.monitor = app.Monitor(sqlite3.connect(":memory:"), self.provider)
++        with mock.patch.object(app, "MyCSULBAuth") as auth_class:
++            auth_class.return_value.is_connected.return_value = False
++            auth_class.return_value.context = None
++            self.dash = app.BeachWatch(self.root, self.monitor, self.provider, auth=FakeAccount(),
++                                       account_root=self.root,
++                                       preferences={"notify_in_app": False, "notify_email": False})
++        self.dash.notifier = NotificationDispatcher(FakeDesktop(), FakeEmail(), FakeAlarm(), FakePush())
++        self.dash.show_alert = lambda *args: None
++
++    def tearDown(self):
++        for pending in self.root.tk.splitlist(self.root.tk.call("after", "info")):
++            self.root.after_cancel(pending)
++        self.root.destroy()
++        self.monitor.db.close()
++
++    def start(self):
++        self.dash.selected = "4321"
++        self.dash.add_watch()
++        self.dash.toggle_sample_session()
++        self.assertEqual(self.provider.session, "Connected")
++        self.dash.toggle_monitor()
++        self.assertTrue(self.monitor.active)
++
++    def test_uc4_history_tab_shows_change_and_empty_message(self):
++        self.dash.selected = "4321"
++        self.dash.add_watch()
++        self.dash.refresh()
++        self.assertIn("No availability changes", self.dash.history_status.cget("text"))
++        self.toggle_and_change()
++        rows = [self.dash.history.item(i, "values") for i in self.dash.history.get_children()]
++        self.assertEqual(len(rows), 1)
++        self.assertEqual(tuple(rows[0][2:]), ("Closed", "Open"))
++        self.assertIn("1 recorded change", self.dash.history_status.cget("text"))
++
++    def toggle_and_change(self):
++        self.dash.toggle_sample_session()
++        self.dash.toggle_monitor()
++        self.dash.watch.selection_set("4321")
++        self.dash.stage_opening()
++        self.dash.run_check()
++        self.dash.refresh()
++
++    def test_uc4_view_history_filters_to_selected_section(self):
++        self.start()
++        self.dash.watch.selection_set("4321")
++        self.dash.view_history()
++        self.assertEqual(self.dash.history_keys[self.dash.history_filter.current()], "4321")
++
++    def test_uc4_stage_alternates_open_and_closed(self):
++        self.start()
++        self.dash.watch.selection_set("4321")
++        self.dash.stage_opening()
++        self.dash.run_check()
++        self.dash.stage_opening()
++        self.dash.run_check()
++        self.dash.history_order.current(1)  # oldest first
++        self.dash.refresh()
++        rows = [self.dash.history.item(i, "values") for i in self.dash.history.get_children()]
++        self.assertEqual([r[3] for r in rows], ["Open", "Closed"])
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.54.0.windows.1
+
