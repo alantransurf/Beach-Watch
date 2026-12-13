@@ -1,6 +1,7 @@
 """Offline BeachWatch presentation demo. Run with Python 3 and Tkinter."""
 
 import argparse
+import os
 import queue
 import re
 import sqlite3
@@ -13,7 +14,12 @@ from tkinter import messagebox, ttk
 
 from auth_manager import AuthenticationError, MyCSULBAuth
 import notifications
+import availability_history as history_module
 from notifications import NotificationDispatcher, alert_from_section
+import monitoring_health as health_module
+from monitoring_health import LookupFailed, NetworkOffline
+# UC2 live checks (Samuel Garcia). SessionExpired is shared so Monitor catches both providers.
+from csulb_schedule import CsulbScheduleProvider, SessionExpired, subject_from_course
 
 
 @dataclass(frozen=True)
@@ -50,19 +56,29 @@ SECTIONS = {
 }
 
 
-class SessionExpired(Exception):
-    pass
-
-
 class DemoProvider:
     def __init__(self):
         self.session = "Disconnected"
         self.staged = {}
+        # UC16 demo switches: network loss and per-section lookup failures.
+        self.offline = False
+        self.failing = set()
 
     def availability(self, section_id):
         if self.session != "Connected":
             raise SessionExpired("Demo session expired. Reconnect to resume checks.")
+        if self.offline:
+            raise NetworkOffline(f"{health_module.NETWORK_ERROR_PREFIX}: no internet connection. Last known results are kept.")
+        if section_id in self.failing or section_id not in SECTIONS:
+            raise LookupFailed(f"{health_module.LOOKUP_ERROR_PREFIX}: MyCSULB did not return this section.")
         return self.staged.get(section_id, SECTIONS[section_id].initial_status)
+
+
+def make_provider():
+    """UC2: live CSULB schedule by default; BEACHWATCH_DATA_SOURCE=demo keeps sample data."""
+    if os.environ.get("BEACHWATCH_DATA_SOURCE", "").strip().lower() == "demo":
+        return DemoProvider()
+    return CsulbScheduleProvider(lambda class_number: subject_from_course(SECTIONS[class_number].course))
 
 
 class Monitor:
@@ -121,6 +137,31 @@ class Monitor:
                     )
                 self.active = False
                 return
+            except NetworkOffline as error:
+                # UC16: record the outage but keep monitoring on and keep last known results.
+                with self.db:
+                    self.db.execute(
+                        "insert into checks (section, at, error) values (?, ?, ?)",
+                        (section_id, at, str(error)),
+                    )
+                return
+            except LookupFailed as error:
+                # UC16: flag only this section; never guess its status.
+                with self.db:
+                    self.db.execute(
+                        "insert into checks (section, at, error) values (?, ?, ?)",
+                        (section_id, at, str(error)),
+                    )
+                continue
+            except Exception as error:
+                # UC2: a failed lookup (unreachable page, section not found) is recorded
+                # as a failed check and retried next time. It is never a status change.
+                with self.db:
+                    self.db.execute(
+                        "insert into checks (section, at, error) values (?, ?, ?)",
+                        (section_id, at, str(error) or type(error).__name__),
+                    )
+                continue
 
             with self.db:
                 self.db.execute(
@@ -369,25 +410,59 @@ class BeachWatch:
         actions.pack(fill="x", pady=(12, 0))
         self.monitor_button = ttk.Button(actions, command=self.toggle_monitor)
         self.monitor_button.pack(side="left")
-        ttk.Button(actions, text="Stage seat opening", command=self.stage_opening).pack(side="left", padx=8)
+        ttk.Button(actions, text="Stage status change", command=self.stage_opening).pack(side="left", padx=8)
+        # UC4: shortcut from a watched section to its history.
+        ttk.Button(actions, text="View history", command=self.view_history).pack(side="right", padx=8)
         ttk.Button(actions, text="Remove selected", command=self.remove_watch).pack(side="right")
-        ttk.Label(watch, text="While active, checks run every 3 seconds. Staging an opening changes the next simulated result.",
+        # Shared by UC4/UC16: sample-data check session until live MyCSULB lookups (UC2) exist.
+        self.sample_session_button = ttk.Button(actions, command=self.toggle_sample_session)
+        self.sample_session_button.pack(side="left")
+        ttk.Label(watch, text="Checks use sample data until live MyCSULB lookups (UC2) are connected. "
+                              "Connect the sample data session, start monitoring, then stage a status change "
+                              "to see it on the next check.",
                   wraplength=650, padding=(0, 12)).pack(anchor="w")
 
         history = self.tab("History", "Availability changes")
         history_controls = ttk.Frame(history)
         history_controls.pack(fill="x", pady=(0, 12))
         ttk.Label(history_controls, text="Section").pack(side="left", padx=(0, 10))
-        self.history_filter = ttk.Combobox(history_controls, state="readonly", width=30,
-                                           values=["All sections", *(section.name for section in SECTIONS.values())])
+        # UC4: filter by watched section, choose the order, explain empty/error states.
+        self.history_keys = [""]
+        self.history_filter = ttk.Combobox(history_controls, state="readonly", width=34,
+                                           values=["All sections"])
         self.history_filter.current(0)
         self.history_filter.pack(side="left")
         self.history_filter.bind("<<ComboboxSelected>>", lambda event: self.refresh())
-        self.history = self.table(history, ("When", "Section", "Previous", "New"), (175, 230, 95, 95))
+        ttk.Label(history_controls, text="Order").pack(side="left", padx=(16, 8))
+        self.history_order = ttk.Combobox(history_controls, state="readonly", width=14,
+                                          values=["Newest first", "Oldest first"])
+        self.history_order.current(0)
+        self.history_order.pack(side="left")
+        self.history_order.bind("<<ComboboxSelected>>", lambda event: self.refresh())
+        self.history_status = ttk.Label(history, text="", padding=(0, 0, 0, 8))
+        self.history_status.pack(anchor="w")
+        self.history = self.table(history, ("When", "Section", "Previous", "New"), (175, 260, 110, 110))
 
         health = self.tab("System Health", "Monitoring health")
         self.health = ttk.Label(health, style="Status.TLabel", justify="left")
         self.health.pack(anchor="w")
+        # UC16: per-section health, stale/failed results and recovery actions.
+        self.connectivity = health_module.ConnectivityMonitor()
+        self.connectivity.check_async()
+        recovery = ttk.Frame(health)
+        recovery.pack(fill="x", pady=(6, 4))
+        ttk.Button(recovery, text="Do recovery action", command=self.do_recovery_action).pack(side="left")
+        ttk.Button(recovery, text="Run check now", command=self.run_check_now).pack(side="left", padx=(8, 0))
+        self.network_button = ttk.Button(recovery, text="Simulate network loss", command=self.toggle_network_loss)
+        self.network_button.pack(side="left", padx=(8, 0))
+        ttk.Button(recovery, text="Simulate lookup failure", command=self.toggle_lookup_failure
+                   ).pack(side="left", padx=(8, 0))
+        self.section_health = self.table(
+            health, ("Section", "Observed status", "Last successful check", "State", "Recovery action"),
+            (215, 115, 170, 120, 160))
+        self.section_health.configure(height=3)
+        self.section_health.master.pack_configure(expand=False, fill="x")  # keep prefs visible
+        self.section_health.bind("<Double-1>", lambda _event: self.do_recovery_action())
         prefs = ttk.LabelFrame(health, text="Account monitoring preferences", padding=10)
         prefs.pack(fill="x", pady=(10, 10))
         self.monitoring_pref_var = tk.BooleanVar(value=bool(self.preferences["monitoring_enabled"]))
@@ -874,6 +949,21 @@ class BeachWatch:
                 self.notice.config(text=f"Monitoring state changed locally; cloud preference save failed: {error}")
         self.refresh()
 
+    # ----- shared by UC4 and UC16 -----
+    @staticmethod
+    def section_label(section_id):
+        return SECTIONS[section_id].name if section_id in SECTIONS else f"Class #{section_id}"
+
+    def toggle_sample_session(self):
+        if self.provider.session == "Connected":
+            self.provider.session = "Disconnected"
+            self.monitor.active = False
+            self.notice.config(text="Sample data session disconnected. Monitoring stopped.")
+        else:
+            self.provider.session = "Connected"
+            self.notice.config(text="Sample data session connected. Start monitoring on the Watchlist tab.")
+        self.refresh()
+
     def stage_opening(self):
         selected = self.watch.selection()
         watched = self.monitor.watched()
@@ -881,16 +971,151 @@ class BeachWatch:
             self.notice.config(text="Start monitoring before staging a seat opening.")
             return
         key = selected[0] if selected else watched[0]
-        if self.status(key) == "Open" or self.provider.staged.get(key) == "Open":
-            self.notice.config(text="This section is already open or has an opening queued.")
+        # UC4 demo: alternate Open/Closed so history shows both directions.
+        target = "Closed" if self.status(key) == "Open" else "Open"
+        self.provider.staged[key] = target
+        self.notice.config(text=f"{target} staged for {self.section_label(key)}. Waiting for the next check.")
+
+    # ----- UC4 -----
+    def view_history(self):
+        selected = self.watch.selection()
+        key = selected[0] if selected else None
+        self.refresh()
+        if key in self.history_keys:
+            self.history_filter.current(self.history_keys.index(key))
+        self.refresh()
+        self.tabs.select(2)
+
+    def refresh_history(self):
+        db = self.monitor.db
+        keys = history_module.history_sections(db, self.monitor.watched())
+        current_key = self.history_keys[self.history_filter.current()] if self.history_filter.current() > 0 else ""
+        self.history_keys = ["", *keys]
+        self.history_filter.config(values=["All sections", *(self.section_label(key) for key in keys)])
+        self.history_filter.current(self.history_keys.index(current_key) if current_key in self.history_keys else 0)
+        selected_key = self.history_keys[self.history_filter.current()]
+        newest = self.history_order.get() != "Oldest first"
+        try:
+            rows = history_module.history_rows(db, selected_key or None, newest_first=newest)
+        except sqlite3.Error as error:
+            self.fill(self.history, [])
+            self.history_status.config(text=f"Could not load availability history: {error}")
             return
-        self.provider.staged[key] = "Open"
-        self.notice.config(text=f"Opening staged for {SECTIONS[key].name}. Waiting for the next check.")
+        self.fill(self.history, ((str(key), (display_time(at), self.section_label(section), before, after))
+                  for key, section, at, before, after in rows))
+        if rows:
+            self.history_status.config(text=f"{len(rows)} recorded change{'s' if len(rows) != 1 else ''} · "
+                                            f"{'newest' if newest else 'oldest'} first")
+        else:
+            self.history_status.config(text=history_module.empty_history_message(
+                self.section_label(selected_key) if selected_key else None))
 
     def expire_session(self):
         self.provider.session = "Expired"
         self.run_check()
         self.refresh()
+
+    # ----- UC16 -----
+    def reconnect_session(self):
+        self.provider.session = "Connected"
+        if self.monitor.watched():
+            self.monitor.active = True
+            self.monitor.check()
+            self.notice.config(text="Session reconnected. Monitoring resumed and a check ran.")
+        else:
+            self.notice.config(text="Session reconnected. Add a section to start monitoring.")
+        self.refresh()
+
+    def run_check_now(self):
+        if self.provider.session != "Connected":
+            self.notice.config(text="The check session is not connected. Use Reconnect session first.")
+        elif not self.monitor.watched():
+            self.notice.config(text="Add a section to your watchlist before running a check.")
+        else:
+            self.provider.offline = not self.connectivity.is_online
+            self.monitor.check()
+            self.notice.config(text="Check finished. See the System Health table for the result.")
+        self.refresh()
+
+    def toggle_network_loss(self):
+        self.connectivity.simulated_offline = not self.connectivity.simulated_offline
+        self.provider.offline = not self.connectivity.is_online
+        if self.connectivity.simulated_offline:
+            self.notice.config(text="Network loss simulated. Checks will fail and last known results are kept.")
+        else:
+            self.notice.config(text="Network restored. Press Retry check or wait for the next check.")
+        self.refresh()
+
+    def toggle_lookup_failure(self):
+        selected = self.section_health.selection() or self.watch.selection()
+        watched = self.monitor.watched()
+        key = selected[0] if selected else (watched[0] if watched else None)
+        if key is None:
+            self.notice.config(text="Add a section to your watchlist first.")
+            return
+        if key in self.provider.failing:
+            self.provider.failing.discard(key)
+            self.notice.config(text=f"Lookup for {self.section_label(key)} works again. Retry the check.")
+        else:
+            self.provider.failing.add(key)
+            self.notice.config(text=f"Lookup failure simulated for {self.section_label(key)} on the next check.")
+        self.refresh()
+
+    def do_recovery_action(self):
+        selected = self.section_health.selection()
+        watched = self.monitor.watched()
+        key = selected[0] if selected else (watched[0] if watched else None)
+        if key is None:
+            self.notice.config(text="Add a section to your watchlist first.")
+            return
+        action = self.section_health_info(key)["action"]
+        if action == health_module.ACTION_RECONNECT:
+            self.reconnect_session()
+        elif action == health_module.ACTION_START:
+            if self.provider.session != "Connected":
+                self.provider.session = "Connected"
+            if not self.monitor.active:
+                self.toggle_monitor()
+            else:
+                self.run_check_now()
+        elif action == health_module.ACTION_WAIT_NETWORK:
+            self.connectivity.check_now()
+            if self.connectivity.is_online:
+                self.run_check_now()
+            else:
+                self.notice.config(text="Still offline. Last known results are kept; try again when you are back online.")
+                self.refresh()
+        elif action == health_module.ACTION_RETRY:
+            self.run_check_now()
+        else:
+            self.notice.config(text=f"{self.section_label(key)} is healthy. No action needed.")
+
+    def section_health_info(self, section_id):
+        return health_module.section_health(
+            self.monitor.db, section_id,
+            interval_seconds=int(self.preferences.get("check_interval_seconds", 30)),
+            monitoring_active=self.monitor.active,
+            session_state=self.provider.session,
+            online=self.connectivity.is_online,
+        )
+
+    def refresh_section_health(self):
+        watched = self.monitor.watched()
+        healths = []
+        rows = []
+        for key in watched:
+            info = self.section_health_info(key)
+            healths.append(info)
+            rows.append((key, (self.section_label(key), info["observed"] or "Unknown",
+                               display_time(info["last_ok"]) if info["last_ok"] else "Never",
+                               info["state"], info["action"])))
+        self.fill(self.section_health, rows)
+        self.network_button.config(text="Restore network" if self.connectivity.simulated_offline
+                                   else "Simulate network loss")
+        counts = health_module.summarize(healths)
+        return (f"Check session (sample data) · {self.provider.session}     |     "
+                f"Network · {self.connectivity.label()}     |     "
+                f"Current · {counts['Current']}   Stale · {counts['Stale']}   Failing · {counts['Failing']}")
 
     def run_check(self):
         self.monitor.check()
@@ -898,6 +1123,8 @@ class BeachWatch:
             self.notice.config(text="Demo session expired. Reconnect, then start monitoring again.")
 
     def tick(self):
+        self.connectivity.check_async()
+        self.provider.offline = not self.connectivity.is_online
         if self.monitor.active:
             self.run_check()
         self.refresh()
@@ -1082,17 +1309,15 @@ class BeachWatch:
         self.account.config(text=button_label)
         self.expire.config(state="normal" if self.monitor.active else "disabled")
         self.monitor_button.config(text="Stop monitoring" if self.monitor.active else "Start monitoring")
+        self.sample_session_button.config(text="Disconnect sample session" if self.provider.session == "Connected"
+                                          else "Connect sample data session")
         running = "Active" if self.monitor.active else "Stopped"
         watched = self.monitor.watched()
         self.fill(self.watch, ((key, (SECTIONS[key].name, self.status(key), running)) for key in watched if key in SECTIONS))
         self.search()
 
         db = self.monitor.db
-        history = db.execute("select id, section, at, before, after from history order by id desc").fetchall()
-        filter_name = self.history_filter.get()
-        self.fill(self.history, ((str(key), (display_time(at), SECTIONS[section].name, before, after))
-                  for key, section, at, before, after in history
-                  if filter_name in ("All sections", SECTIONS[section].name)))
+        self.refresh_history()
         delivery_rows = [
             (f"test-{index}", (alert.detected_at.strftime("%b %d, %I:%M:%S %p"),
                                f"[Test] {alert.course} · Section {alert.section_number}",
@@ -1116,10 +1341,11 @@ class BeachWatch:
         self.health.config(text=f"Monitoring · {running}     |     Local database · Available     |     Watching · {len(watched)}\n"
                                 f"Last success · {display_time(latest_success[0]) if latest_success else 'None yet'}\n"
                                 f"Last failure · {display_time(latest_failure[0]) if latest_failure else 'None yet'}     |     Failed checks · {failures}\n"
+                                + self.refresh_section_health() + "\n"
                                 + self.notification_health_text())
         self.channel_label.config(text=self.notifier.channel_status(**self.channel_kwargs()))
         self._update_alarm_button()
-        self.fill(self.checks, ((str(key), (display_time(at), SECTIONS[section].name, error or status))
+        self.fill(self.checks, ((str(key), (display_time(at), self.section_label(section), error or status))
                   for key, section, at, status, error in checks))
 
         if self.auth:
@@ -1157,6 +1383,9 @@ class BeachWatch:
             self.monitor.reset()
             self.provider.session = "Disconnected"
             self.provider.staged.clear()
+            self.provider.offline = False
+            self.provider.failing.clear()
+            self.connectivity.simulated_offline = False
             for popup in self.popups:
                 if popup.winfo_exists():
                     popup.destroy()
@@ -1171,7 +1400,7 @@ class BeachWatch:
 def launch_dashboard(account_root, auth):
     """Launch the dashboard after restoring account preferences and cloud watchlist."""
     root = tk.Tk()
-    provider = DemoProvider()
+    provider = make_provider()
     user_id = (auth.user or {}).get("id", "local")
     safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", user_id)
     db_path = Path(__file__).with_name(f"beachwatch_{safe_id}.sqlite3")
