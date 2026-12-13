@@ -1,0 +1,676 @@
+ beachwatch_demo.py   | 176 ++++++++++++++++++++++++++++++++++++-
+ monitoring_health.py | 186 +++++++++++++++++++++++++++++++++++++++
+ test_monitoring.py   | 205 +++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 565 insertions(+), 2 deletions(-)
+ create mode 100644 monitoring_health.py
+ create mode 100644 test_monitoring.py
+
+diff --git a/beachwatch_demo.py b/beachwatch_demo.py
+index a5d7680..4d1065a 100644
+--- a/beachwatch_demo.py
++++ b/beachwatch_demo.py
+@@ -14,6 +14,8 @@ from tkinter import messagebox, ttk
+ from auth_manager import AuthenticationError, MyCSULBAuth
+ import notifications
+ from notifications import NotificationDispatcher, alert_from_section
++import monitoring_health as health_module
++from monitoring_health import LookupFailed, NetworkOffline
+ 
+ 
+ @dataclass(frozen=True)
+@@ -58,10 +60,17 @@ class DemoProvider:
+     def __init__(self):
+         self.session = "Disconnected"
+         self.staged = {}
++        # UC16 demo switches (Sena Matsuzoe): network loss and per-section lookup failures.
++        self.offline = False
++        self.failing = set()
+ 
+     def availability(self, section_id):
+         if self.session != "Connected":
+             raise SessionExpired("Demo session expired. Reconnect to resume checks.")
++        if self.offline:
++            raise NetworkOffline(f"{health_module.NETWORK_ERROR_PREFIX}: no internet connection. Last known results are kept.")
++        if section_id in self.failing or section_id not in SECTIONS:
++            raise LookupFailed(f"{health_module.LOOKUP_ERROR_PREFIX}: MyCSULB did not return this section.")
+         return self.staged.get(section_id, SECTIONS[section_id].initial_status)
+ 
+ 
+@@ -121,6 +130,22 @@ class Monitor:
+                     )
+                 self.active = False
+                 return
++            except NetworkOffline as error:
++                # UC16: record the outage but keep monitoring on and keep last known results.
++                with self.db:
++                    self.db.execute(
++                        "insert into checks (section, at, error) values (?, ?, ?)",
++                        (section_id, at, str(error)),
++                    )
++                return
++            except LookupFailed as error:
++                # UC16: flag only this section; never guess its status.
++                with self.db:
++                    self.db.execute(
++                        "insert into checks (section, at, error) values (?, ?, ?)",
++                        (section_id, at, str(error)),
++                    )
++                continue
+ 
+             with self.db:
+                 self.db.execute(
+@@ -371,7 +396,12 @@ class BeachWatch:
+         self.monitor_button.pack(side="left")
+         ttk.Button(actions, text="Stage seat opening", command=self.stage_opening).pack(side="left", padx=8)
+         ttk.Button(actions, text="Remove selected", command=self.remove_watch).pack(side="right")
+-        ttk.Label(watch, text="While active, checks run every 3 seconds. Staging an opening changes the next simulated result.",
++        # Shared by UC4/UC16 (Sena Matsuzoe): sample-data check session until live MyCSULB lookups (UC2) exist.
++        self.sample_session_button = ttk.Button(actions, command=self.toggle_sample_session)
++        self.sample_session_button.pack(side="left")
++        ttk.Label(watch, text="Checks use sample data until live MyCSULB lookups (UC2) are connected. "
++                              "Connect the sample data session, start monitoring, then stage a status change "
++                              "to see it on the next check.",
+                   wraplength=650, padding=(0, 12)).pack(anchor="w")
+ 
+         history = self.tab("History", "Availability changes")
+@@ -388,6 +418,23 @@ class BeachWatch:
+         health = self.tab("System Health", "Monitoring health")
+         self.health = ttk.Label(health, style="Status.TLabel", justify="left")
+         self.health.pack(anchor="w")
++        # UC16 (Sena Matsuzoe): per-section health, stale/failed results and recovery actions.
++        self.connectivity = health_module.ConnectivityMonitor()
++        self.connectivity.check_async()
++        recovery = ttk.Frame(health)
++        recovery.pack(fill="x", pady=(6, 4))
++        ttk.Button(recovery, text="Do recovery action", command=self.do_recovery_action).pack(side="left")
++        ttk.Button(recovery, text="Run check now", command=self.run_check_now).pack(side="left", padx=(8, 0))
++        self.network_button = ttk.Button(recovery, text="Simulate network loss", command=self.toggle_network_loss)
++        self.network_button.pack(side="left", padx=(8, 0))
++        ttk.Button(recovery, text="Simulate lookup failure", command=self.toggle_lookup_failure
++                   ).pack(side="left", padx=(8, 0))
++        self.section_health = self.table(
++            health, ("Section", "Observed status", "Last successful check", "State", "Recovery action"),
++            (215, 115, 170, 120, 160))
++        self.section_health.configure(height=3)
++        self.section_health.master.pack_configure(expand=False, fill="x")  # keep prefs visible
++        self.section_health.bind("<Double-1>", lambda _event: self.do_recovery_action())
+         prefs = ttk.LabelFrame(health, text="Account monitoring preferences", padding=10)
+         prefs.pack(fill="x", pady=(10, 10))
+         self.monitoring_pref_var = tk.BooleanVar(value=bool(self.preferences["monitoring_enabled"]))
+@@ -874,6 +921,21 @@ class BeachWatch:
+                 self.notice.config(text=f"Monitoring state changed locally; cloud preference save failed: {error}")
+         self.refresh()
+ 
++    # ----- shared by UC4 and UC16 (Sena Matsuzoe) -----
++    @staticmethod
++    def section_label(section_id):
++        return SECTIONS[section_id].name if section_id in SECTIONS else f"Class #{section_id}"
++
++    def toggle_sample_session(self):
++        if self.provider.session == "Connected":
++            self.provider.session = "Disconnected"
++            self.monitor.active = False
++            self.notice.config(text="Sample data session disconnected. Monitoring stopped.")
++        else:
++            self.provider.session = "Connected"
++            self.notice.config(text="Sample data session connected. Start monitoring on the Watchlist tab.")
++        self.refresh()
++
+     def stage_opening(self):
+         selected = self.watch.selection()
+         watched = self.monitor.watched()
+@@ -892,12 +954,116 @@ class BeachWatch:
+         self.run_check()
+         self.refresh()
+ 
++    # ----- UC16 (Sena Matsuzoe) -----
++    def reconnect_session(self):
++        self.provider.session = "Connected"
++        if self.monitor.watched():
++            self.monitor.active = True
++            self.monitor.check()
++            self.notice.config(text="Session reconnected. Monitoring resumed and a check ran.")
++        else:
++            self.notice.config(text="Session reconnected. Add a section to start monitoring.")
++        self.refresh()
++
++    def run_check_now(self):
++        if self.provider.session != "Connected":
++            self.notice.config(text="The check session is not connected. Use Reconnect session first.")
++        elif not self.monitor.watched():
++            self.notice.config(text="Add a section to your watchlist before running a check.")
++        else:
++            self.provider.offline = not self.connectivity.is_online
++            self.monitor.check()
++            self.notice.config(text="Check finished. See the System Health table for the result.")
++        self.refresh()
++
++    def toggle_network_loss(self):
++        self.connectivity.simulated_offline = not self.connectivity.simulated_offline
++        self.provider.offline = not self.connectivity.is_online
++        if self.connectivity.simulated_offline:
++            self.notice.config(text="Network loss simulated. Checks will fail and last known results are kept.")
++        else:
++            self.notice.config(text="Network restored. Press Retry check or wait for the next check.")
++        self.refresh()
++
++    def toggle_lookup_failure(self):
++        selected = self.section_health.selection() or self.watch.selection()
++        watched = self.monitor.watched()
++        key = selected[0] if selected else (watched[0] if watched else None)
++        if key is None:
++            self.notice.config(text="Add a section to your watchlist first.")
++            return
++        if key in self.provider.failing:
++            self.provider.failing.discard(key)
++            self.notice.config(text=f"Lookup for {self.section_label(key)} works again. Retry the check.")
++        else:
++            self.provider.failing.add(key)
++            self.notice.config(text=f"Lookup failure simulated for {self.section_label(key)} on the next check.")
++        self.refresh()
++
++    def do_recovery_action(self):
++        selected = self.section_health.selection()
++        watched = self.monitor.watched()
++        key = selected[0] if selected else (watched[0] if watched else None)
++        if key is None:
++            self.notice.config(text="Add a section to your watchlist first.")
++            return
++        action = self.section_health_info(key)["action"]
++        if action == health_module.ACTION_RECONNECT:
++            self.reconnect_session()
++        elif action == health_module.ACTION_START:
++            if self.provider.session != "Connected":
++                self.provider.session = "Connected"
++            if not self.monitor.active:
++                self.toggle_monitor()
++            else:
++                self.run_check_now()
++        elif action == health_module.ACTION_WAIT_NETWORK:
++            self.connectivity.check_now()
++            if self.connectivity.is_online:
++                self.run_check_now()
++            else:
++                self.notice.config(text="Still offline. Last known results are kept; try again when you are back online.")
++                self.refresh()
++        elif action == health_module.ACTION_RETRY:
++            self.run_check_now()
++        else:
++            self.notice.config(text=f"{self.section_label(key)} is healthy. No action needed.")
++
++    def section_health_info(self, section_id):
++        return health_module.section_health(
++            self.monitor.db, section_id,
++            interval_seconds=int(self.preferences.get("check_interval_seconds", 30)),
++            monitoring_active=self.monitor.active,
++            session_state=self.provider.session,
++            online=self.connectivity.is_online,
++        )
++
++    def refresh_section_health(self):
++        watched = self.monitor.watched()
++        healths = []
++        rows = []
++        for key in watched:
++            info = self.section_health_info(key)
++            healths.append(info)
++            rows.append((key, (self.section_label(key), info["observed"] or "Unknown",
++                               display_time(info["last_ok"]) if info["last_ok"] else "Never",
++                               info["state"], info["action"])))
++        self.fill(self.section_health, rows)
++        self.network_button.config(text="Restore network" if self.connectivity.simulated_offline
++                                   else "Simulate network loss")
++        counts = health_module.summarize(healths)
++        return (f"Check session (sample data) · {self.provider.session}     |     "
++                f"Network · {self.connectivity.label()}     |     "
++                f"Current · {counts['Current']}   Stale · {counts['Stale']}   Failing · {counts['Failing']}")
++
+     def run_check(self):
+         self.monitor.check()
+         if self.provider.session == "Expired":
+             self.notice.config(text="Demo session expired. Reconnect, then start monitoring again.")
+ 
+     def tick(self):
++        self.connectivity.check_async()
++        self.provider.offline = not self.connectivity.is_online
+         if self.monitor.active:
+             self.run_check()
+         self.refresh()
+@@ -1082,6 +1248,8 @@ class BeachWatch:
+         self.account.config(text=button_label)
+         self.expire.config(state="normal" if self.monitor.active else "disabled")
+         self.monitor_button.config(text="Stop monitoring" if self.monitor.active else "Start monitoring")
++        self.sample_session_button.config(text="Disconnect sample session" if self.provider.session == "Connected"
++                                          else "Connect sample data session")
+         running = "Active" if self.monitor.active else "Stopped"
+         watched = self.monitor.watched()
+         self.fill(self.watch, ((key, (SECTIONS[key].name, self.status(key), running)) for key in watched if key in SECTIONS))
+@@ -1116,10 +1284,11 @@ class BeachWatch:
+         self.health.config(text=f"Monitoring · {running}     |     Local database · Available     |     Watching · {len(watched)}\n"
+                                 f"Last success · {display_time(latest_success[0]) if latest_success else 'None yet'}\n"
+                                 f"Last failure · {display_time(latest_failure[0]) if latest_failure else 'None yet'}     |     Failed checks · {failures}\n"
++                                + self.refresh_section_health() + "\n"
+                                 + self.notification_health_text())
+         self.channel_label.config(text=self.notifier.channel_status(**self.channel_kwargs()))
+         self._update_alarm_button()
+-        self.fill(self.checks, ((str(key), (display_time(at), SECTIONS[section].name, error or status))
++        self.fill(self.checks, ((str(key), (display_time(at), self.section_label(section), error or status))
+                   for key, section, at, status, error in checks))
+ 
+         if self.auth:
+@@ -1157,6 +1326,9 @@ class BeachWatch:
+             self.monitor.reset()
+             self.provider.session = "Disconnected"
+             self.provider.staged.clear()
++            self.provider.offline = False
++            self.provider.failing.clear()
++            self.connectivity.simulated_offline = False
+             for popup in self.popups:
+                 if popup.winfo_exists():
+                     popup.destroy()
+diff --git a/monitoring_health.py b/monitoring_health.py
+new file mode 100644
+index 0000000..e377274
+--- /dev/null
++++ b/monitoring_health.py
+@@ -0,0 +1,186 @@
++"""UC16 Monitoring & System Health (Sena Matsuzoe).
++
++UC16 (SRS FR-16): for every watched section the dashboard shows the latest
++observed status, the last successful check, whether that result is current or
++stale, failures, and the recovery action the student should take. A failed
++check never replaces the last observed status with a guess.
++
++Status checks currently run against sample data (DemoProvider); the real
++MyCSULB availability lookup belongs to UC2 and plugs into the same Monitor.
++"""
++from __future__ import annotations
++
++import os
++import socket
++import threading
++import time
++from datetime import datetime
++from urllib.parse import urlparse
++
++# A result older than STALE_FACTOR x the check interval is shown as stale.
++STALE_FACTOR = 3
++
++SESSION_ERROR_PREFIX = "Session expired"
++NETWORK_ERROR_PREFIX = "Network offline"
++LOOKUP_ERROR_PREFIX = "Section lookup failed"
++
++ACTION_NONE = "None needed"
++ACTION_START = "Start monitoring"
++ACTION_RECONNECT = "Reconnect session"
++ACTION_RETRY = "Retry check"
++ACTION_WAIT_NETWORK = "Retry when back online"
++
++
++class NetworkOffline(Exception):
++    """The computer cannot reach the network, so no check could run."""
++
++
++class LookupFailed(Exception):
++    """One section could not be looked up; other sections may still work."""
++
++
++def _parse(value):
++    if not value:
++        return None
++    try:
++        parsed = datetime.fromisoformat(str(value))
++    except ValueError:
++        return None
++    return parsed if parsed.tzinfo else parsed.astimezone()
++
++
++# ----------------------------------------------------------------- UC16 health
++def classify_error(error_text):
++    text = error_text or ""
++    if text.startswith(SESSION_ERROR_PREFIX) or "session expired" in text.lower():
++        return "session"
++    if text.startswith(NETWORK_ERROR_PREFIX):
++        return "network"
++    return "lookup"
++
++
++def section_health(db, section_id, *, now=None, interval_seconds=30, monitoring_active=False,
++                   session_state="Connected", online=True):
++    """Health of one watched section for the System Health table.
++
++    Returns a dict with: observed (last successful status or None), last_ok
++    (ISO time or None), state (Current / Stale / Not checked yet / Lookup failed
++    / Offline / Session expired), detail and action (the recovery action).
++    """
++    now = now or datetime.now().astimezone()
++    ok = db.execute(
++        "select at, status from checks where section = ? and error is null order by id desc limit 1",
++        (section_id,),
++    ).fetchone()
++    last = db.execute(
++        "select at, status, error from checks where section = ? order by id desc limit 1",
++        (section_id,),
++    ).fetchone()
++    result = {"observed": ok[1] if ok else None, "last_ok": ok[0] if ok else None,
++              "state": "Current", "detail": "", "action": ACTION_NONE}
++
++    if session_state == "Expired":
++        result.update(state="Session expired", detail="Checks are paused until you reconnect.",
++                      action=ACTION_RECONNECT)
++        return result
++    if not online:
++        result.update(state="Offline", detail="Showing the last known result.",
++                      action=ACTION_WAIT_NETWORK)
++        return result
++    if last is None:
++        result.update(state="Not checked yet", detail="No check has run for this section.",
++                      action=ACTION_START if not monitoring_active else ACTION_RETRY)
++        return result
++    if last[2]:
++        kind = classify_error(last[2])
++        if kind == "session":
++            result.update(state="Session expired", detail=last[2], action=ACTION_RECONNECT)
++        elif kind == "network":
++            result.update(state="Offline", detail="Showing the last known result.",
++                          action=ACTION_WAIT_NETWORK)
++        else:
++            result.update(state="Lookup failed", detail=last[2], action=ACTION_RETRY)
++        return result
++
++    checked_at = _parse(last[0])
++    limit = max(1, int(interval_seconds)) * STALE_FACTOR
++    if checked_at is None or (now - checked_at).total_seconds() > limit:
++        result.update(state="Stale", detail=f"Last result is older than {limit} seconds.",
++                      action=ACTION_RETRY if monitoring_active else ACTION_START)
++    return result
++
++
++def summarize(healths):
++    """Counts for the overview line: current, stale, failing sections."""
++    counts = {"Current": 0, "Stale": 0, "Failing": 0, "Not checked": 0}
++    for health in healths:
++        state = health["state"]
++        if state == "Current":
++            counts["Current"] += 1
++        elif state == "Stale":
++            counts["Stale"] += 1
++        elif state == "Not checked yet":
++            counts["Not checked"] += 1
++        else:
++            counts["Failing"] += 1
++    return counts
++
++
++class ConnectivityMonitor:
++    """Tracks whether this computer is online without blocking the UI.
++
++    check_async() probes the Supabase host (or a public DNS server) in a
++    background thread at most once every `min_gap` seconds. `simulated_offline`
++    lets the demo show the offline state on purpose.
++    """
++
++    def __init__(self, host=None, port=443, timeout=3.0, min_gap=15.0, probe=None):
++        if host is None:
++            host = urlparse(os.getenv("SUPABASE_URL", "")).hostname or "1.1.1.1"
++        self.host, self.port, self.timeout, self.min_gap = host, port, timeout, min_gap
++        self._probe = probe or self._socket_probe
++        self.online: bool | None = None  # None = not checked yet
++        self.simulated_offline = False
++        self._last_probe = 0.0
++        self._running = False
++        self._lock = threading.Lock()
++
++    def _socket_probe(self):
++        with socket.create_connection((self.host, self.port), timeout=self.timeout):
++            return True
++
++    def check_now(self):
++        try:
++            self.online = bool(self._probe())
++        except OSError:
++            self.online = False
++        self._last_probe = time.monotonic()
++        return self.online
++
++    def check_async(self):
++        with self._lock:
++            if self._running or time.monotonic() - self._last_probe < self.min_gap:
++                return
++            self._running = True
++
++        def work():
++            try:
++                self.check_now()
++            finally:
++                with self._lock:
++                    self._running = False
++
++        threading.Thread(target=work, name="beachwatch-connectivity", daemon=True).start()
++
++    @property
++    def is_online(self):
++        if self.simulated_offline:
++            return False
++        return self.online is not False
++
++    def label(self):
++        if self.simulated_offline:
++            return "Offline (simulated)"
++        if self.online is None:
++            return "Checking…"
++        return "Online" if self.online else "Offline"
+diff --git a/test_monitoring.py b/test_monitoring.py
+new file mode 100644
+index 0000000..e07d025
+--- /dev/null
++++ b/test_monitoring.py
+@@ -0,0 +1,205 @@
++"""Tests for UC16 Monitoring & System Health (Sena Matsuzoe).
++
++Run: python -m unittest test_monitoring
++"""
++import sqlite3
++import tempfile
++import tkinter as tk
++import unittest
++from datetime import datetime, timedelta
++from pathlib import Path
++from unittest import mock
++
++import monitoring_health as mh
++import notifications
++from test_notifications import FakeAccount, FakeAlarm, FakeDesktop, FakeEmail, FakePush
++from notifications import NotificationDispatcher
++
++
++def make_monitor():
++    import beachwatch_demo as app
++    app.SECTIONS.clear()
++    app.SECTIONS.update({
++        "4321": app.Section("ACCT 300B", "Intermediate Accounting", "03", "4321", "", "Closed"),
++        "4322": app.Section("CECS 323", "Database Fundamentals", "04", "4322", "", "Open"),
++    })
++    provider = app.DemoProvider()
++    provider.session = "Connected"
++    monitor = app.Monitor(sqlite3.connect(":memory:"), provider)
++    return app, provider, monitor
++
++
++class HealthTests(unittest.TestCase):
++    def setUp(self):
++        self.app, self.provider, self.monitor = make_monitor()
++        self.monitor.watch("4321")
++        self.monitor.watch("4322")
++
++    def tearDown(self):
++        self.monitor.db.close()
++
++    def info(self, key, **kwargs):
++        kwargs.setdefault("interval_seconds", 30)
++        kwargs.setdefault("monitoring_active", True)
++        return mh.section_health(self.monitor.db, key, **kwargs)
++
++    def test_not_checked_yet(self):
++        self.assertEqual(self.info("4321", monitoring_active=False)["state"], "Not checked yet")
++        self.assertEqual(self.info("4321", monitoring_active=False)["action"], mh.ACTION_START)
++
++    def test_current_after_successful_check(self):
++        self.monitor.check()
++        info = self.info("4321")
++        self.assertEqual((info["state"], info["observed"], info["action"]), ("Current", "Closed", mh.ACTION_NONE))
++
++    def test_stale_after_three_intervals(self):
++        self.monitor.check()
++        later = datetime.now().astimezone() + timedelta(seconds=91)
++        info = self.info("4321", now=later)
++        self.assertEqual(info["state"], "Stale")
++        self.assertEqual(info["action"], mh.ACTION_RETRY)
++        self.assertEqual(self.info("4321", now=later, monitoring_active=False)["action"], mh.ACTION_START)
++
++    def test_lookup_failure_flags_only_that_section_and_keeps_status(self):
++        self.monitor.check()
++        self.provider.failing.add("4321")
++        self.monitor.check()
++        bad, good = self.info("4321"), self.info("4322")
++        self.assertEqual((bad["state"], bad["observed"], bad["action"]), ("Lookup failed", "Closed", mh.ACTION_RETRY))
++        self.assertEqual(good["state"], "Current")
++
++    def test_network_loss_keeps_last_known_and_monitoring_on(self):
++        self.monitor.active = True
++        self.monitor.check()
++        self.provider.offline = True
++        self.monitor.check()
++        info = self.info("4321")
++        self.assertEqual((info["state"], info["observed"]), ("Offline", "Closed"))
++        self.assertEqual(info["action"], mh.ACTION_WAIT_NETWORK)
++        self.assertTrue(self.monitor.active)
++        self.assertEqual(self.info("4321", online=False)["state"], "Offline")
++
++    def test_session_expired_needs_reconnect(self):
++        self.monitor.active = True
++        self.monitor.check()
++        self.provider.session = "Expired"
++        self.monitor.check()
++        self.assertFalse(self.monitor.active)
++        info = self.info("4321", session_state="Expired")
++        self.assertEqual((info["state"], info["action"], info["observed"]),
++                         ("Session expired", mh.ACTION_RECONNECT, "Closed"))
++
++    def test_failed_lookup_is_not_recorded_as_change(self):
++        self.monitor.check()
++        self.provider.failing.add("4321")
++        self.monitor.check()
++        self.provider.failing.clear()
++        self.monitor.check()
++        self.assertEqual(self.monitor.db.execute("select count(*) from history").fetchone()[0], 0)
++
++    def test_summary_counts(self):
++        counts = mh.summarize([{"state": "Current"}, {"state": "Stale"}, {"state": "Lookup failed"},
++                               {"state": "Not checked yet"}])
++        self.assertEqual(counts, {"Current": 1, "Stale": 1, "Failing": 1, "Not checked": 1})
++
++
++class ConnectivityTests(unittest.TestCase):
++    def test_probe_success_and_failure(self):
++        ok = mh.ConnectivityMonitor(probe=lambda: True)
++        self.assertEqual(ok.label(), "Checking…")
++        ok.check_now()
++        self.assertTrue(ok.is_online)
++        self.assertEqual(ok.label(), "Online")
++
++        def fail():
++            raise OSError("no route")
++        bad = mh.ConnectivityMonitor(probe=fail)
++        bad.check_now()
++        self.assertFalse(bad.is_online)
++        self.assertEqual(bad.label(), "Offline")
++
++    def test_simulated_offline_overrides(self):
++        conn = mh.ConnectivityMonitor(probe=lambda: True)
++        conn.check_now()
++        conn.simulated_offline = True
++        self.assertFalse(conn.is_online)
++        self.assertEqual(conn.label(), "Offline (simulated)")
++
++
++class HealthDashboardTests(unittest.TestCase):
++    """The real Tk dashboard with fake account/notifiers (no network, no popups)."""
++
++    def setUp(self):
++        import beachwatch_demo as app
++        self.app = app
++        try:
++            self.root = tk.Tk()
++        except tk.TclError as error:  # pragma: no cover
++            self.skipTest(f"Tk unavailable: {error}")
++        self.root.withdraw()
++        self.tmp = tempfile.TemporaryDirectory()
++        patcher = mock.patch.object(notifications, "LOCAL_SETTINGS_PATH",
++                                    Path(self.tmp.name) / "notification_settings.json")
++        patcher.start()
++        self.addCleanup(patcher.stop)
++        self.addCleanup(self.tmp.cleanup)
++        conn_patch = mock.patch.object(mh.ConnectivityMonitor, "_socket_probe", lambda self: True)
++        conn_patch.start()
++        self.addCleanup(conn_patch.stop)
++        self.provider = app.DemoProvider()
++        self.monitor = app.Monitor(sqlite3.connect(":memory:"), self.provider)
++        with mock.patch.object(app, "MyCSULBAuth") as auth_class:
++            auth_class.return_value.is_connected.return_value = False
++            auth_class.return_value.context = None
++            self.dash = app.BeachWatch(self.root, self.monitor, self.provider, auth=FakeAccount(),
++                                       account_root=self.root,
++                                       preferences={"notify_in_app": False, "notify_email": False})
++        self.dash.notifier = NotificationDispatcher(FakeDesktop(), FakeEmail(), FakeAlarm(), FakePush())
++        self.dash.show_alert = lambda *args: None
++        self.dash.connectivity.online = True
++
++    def tearDown(self):
++        for pending in self.root.tk.splitlist(self.root.tk.call("after", "info")):
++            self.root.after_cancel(pending)
++        self.root.destroy()
++        self.monitor.db.close()
++
++    def start(self):
++        self.dash.selected = "4321"
++        self.dash.add_watch()
++        self.dash.toggle_sample_session()
++        self.assertEqual(self.provider.session, "Connected")
++        self.dash.toggle_monitor()
++        self.assertTrue(self.monitor.active)
++
++    def test_uc16_table_and_recovery_after_session_expiry(self):
++        self.start()
++        self.dash.refresh()
++        self.assertEqual(self.dash.section_health.item("4321", "values")[3], "Current")
++        self.dash.expire_session()
++        self.assertEqual(self.dash.section_health.item("4321", "values")[4], mh.ACTION_RECONNECT)
++        self.dash.section_health.selection_set("4321")
++        self.dash.do_recovery_action()
++        self.assertEqual(self.provider.session, "Connected")
++        self.assertTrue(self.monitor.active)
++        self.assertEqual(self.dash.section_health.item("4321", "values")[3], "Current")
++
++    def test_uc16_network_loss_and_lookup_failure(self):
++        self.start()
++        self.dash.toggle_network_loss()
++        self.dash.run_check_now()
++        values = self.dash.section_health.item("4321", "values")
++        self.assertEqual((values[1], values[3]), ("Closed", "Offline"))
++        self.assertIn("Offline (simulated)", self.dash.health.cget("text"))
++        self.dash.toggle_network_loss()
++        self.dash.section_health.selection_set("4321")
++        self.dash.toggle_lookup_failure()
++        self.dash.run_check_now()
++        self.assertEqual(self.dash.section_health.item("4321", "values")[3], "Lookup failed")
++        self.dash.toggle_lookup_failure()
++        self.dash.do_recovery_action()
++        self.assertEqual(self.dash.section_health.item("4321", "values")[3], "Current")
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.54.0.windows.1
+
