@@ -16,6 +16,8 @@ from auth_manager import AuthenticationError, MyCSULBAuth
 import notifications
 import availability_history as history_module
 from notifications import NotificationDispatcher, alert_from_section
+import monitoring_health as health_module
+from monitoring_health import LookupFailed, NetworkOffline
 # UC2 live checks (Samuel Garcia). SessionExpired is shared so Monitor catches both providers.
 from csulb_schedule import CsulbScheduleProvider, SessionExpired, subject_from_course
 
@@ -58,10 +60,17 @@ class DemoProvider:
     def __init__(self):
         self.session = "Disconnected"
         self.staged = {}
+        # UC16 demo switches: network loss and per-section lookup failures.
+        self.offline = False
+        self.failing = set()
 
     def availability(self, section_id):
         if self.session != "Connected":
             raise SessionExpired("Demo session expired. Reconnect to resume checks.")
+        if self.offline:
+            raise NetworkOffline(f"{health_module.NETWORK_ERROR_PREFIX}: no internet connection. Last known results are kept.")
+        if section_id in self.failing or section_id not in SECTIONS:
+            raise LookupFailed(f"{health_module.LOOKUP_ERROR_PREFIX}: MyCSULB did not return this section.")
         return self.staged.get(section_id, SECTIONS[section_id].initial_status)
 
 
@@ -128,6 +137,22 @@ class Monitor:
                     )
                 self.active = False
                 return
+            except NetworkOffline as error:
+                # UC16: record the outage but keep monitoring on and keep last known results.
+                with self.db:
+                    self.db.execute(
+                        "insert into checks (section, at, error) values (?, ?, ?)",
+                        (section_id, at, str(error)),
+                    )
+                return
+            except LookupFailed as error:
+                # UC16: flag only this section; never guess its status.
+                with self.db:
+                    self.db.execute(
+                        "insert into checks (section, at, error) values (?, ?, ?)",
+                        (section_id, at, str(error)),
+                    )
+                continue
             except Exception as error:
                 # UC2: a failed lookup (unreachable page, section not found) is recorded
                 # as a failed check and retried next time. It is never a status change.
@@ -421,6 +446,23 @@ class BeachWatch:
         health = self.tab("System Health", "Monitoring health")
         self.health = ttk.Label(health, style="Status.TLabel", justify="left")
         self.health.pack(anchor="w")
+        # UC16: per-section health, stale/failed results and recovery actions.
+        self.connectivity = health_module.ConnectivityMonitor()
+        self.connectivity.check_async()
+        recovery = ttk.Frame(health)
+        recovery.pack(fill="x", pady=(6, 4))
+        ttk.Button(recovery, text="Do recovery action", command=self.do_recovery_action).pack(side="left")
+        ttk.Button(recovery, text="Run check now", command=self.run_check_now).pack(side="left", padx=(8, 0))
+        self.network_button = ttk.Button(recovery, text="Simulate network loss", command=self.toggle_network_loss)
+        self.network_button.pack(side="left", padx=(8, 0))
+        ttk.Button(recovery, text="Simulate lookup failure", command=self.toggle_lookup_failure
+                   ).pack(side="left", padx=(8, 0))
+        self.section_health = self.table(
+            health, ("Section", "Observed status", "Last successful check", "State", "Recovery action"),
+            (215, 115, 170, 120, 160))
+        self.section_health.configure(height=3)
+        self.section_health.master.pack_configure(expand=False, fill="x")  # keep prefs visible
+        self.section_health.bind("<Double-1>", lambda _event: self.do_recovery_action())
         prefs = ttk.LabelFrame(health, text="Account monitoring preferences", padding=10)
         prefs.pack(fill="x", pady=(10, 10))
         self.monitoring_pref_var = tk.BooleanVar(value=bool(self.preferences["monitoring_enabled"]))
@@ -973,12 +1015,116 @@ class BeachWatch:
         self.run_check()
         self.refresh()
 
+    # ----- UC16 -----
+    def reconnect_session(self):
+        self.provider.session = "Connected"
+        if self.monitor.watched():
+            self.monitor.active = True
+            self.monitor.check()
+            self.notice.config(text="Session reconnected. Monitoring resumed and a check ran.")
+        else:
+            self.notice.config(text="Session reconnected. Add a section to start monitoring.")
+        self.refresh()
+
+    def run_check_now(self):
+        if self.provider.session != "Connected":
+            self.notice.config(text="The check session is not connected. Use Reconnect session first.")
+        elif not self.monitor.watched():
+            self.notice.config(text="Add a section to your watchlist before running a check.")
+        else:
+            self.provider.offline = not self.connectivity.is_online
+            self.monitor.check()
+            self.notice.config(text="Check finished. See the System Health table for the result.")
+        self.refresh()
+
+    def toggle_network_loss(self):
+        self.connectivity.simulated_offline = not self.connectivity.simulated_offline
+        self.provider.offline = not self.connectivity.is_online
+        if self.connectivity.simulated_offline:
+            self.notice.config(text="Network loss simulated. Checks will fail and last known results are kept.")
+        else:
+            self.notice.config(text="Network restored. Press Retry check or wait for the next check.")
+        self.refresh()
+
+    def toggle_lookup_failure(self):
+        selected = self.section_health.selection() or self.watch.selection()
+        watched = self.monitor.watched()
+        key = selected[0] if selected else (watched[0] if watched else None)
+        if key is None:
+            self.notice.config(text="Add a section to your watchlist first.")
+            return
+        if key in self.provider.failing:
+            self.provider.failing.discard(key)
+            self.notice.config(text=f"Lookup for {self.section_label(key)} works again. Retry the check.")
+        else:
+            self.provider.failing.add(key)
+            self.notice.config(text=f"Lookup failure simulated for {self.section_label(key)} on the next check.")
+        self.refresh()
+
+    def do_recovery_action(self):
+        selected = self.section_health.selection()
+        watched = self.monitor.watched()
+        key = selected[0] if selected else (watched[0] if watched else None)
+        if key is None:
+            self.notice.config(text="Add a section to your watchlist first.")
+            return
+        action = self.section_health_info(key)["action"]
+        if action == health_module.ACTION_RECONNECT:
+            self.reconnect_session()
+        elif action == health_module.ACTION_START:
+            if self.provider.session != "Connected":
+                self.provider.session = "Connected"
+            if not self.monitor.active:
+                self.toggle_monitor()
+            else:
+                self.run_check_now()
+        elif action == health_module.ACTION_WAIT_NETWORK:
+            self.connectivity.check_now()
+            if self.connectivity.is_online:
+                self.run_check_now()
+            else:
+                self.notice.config(text="Still offline. Last known results are kept; try again when you are back online.")
+                self.refresh()
+        elif action == health_module.ACTION_RETRY:
+            self.run_check_now()
+        else:
+            self.notice.config(text=f"{self.section_label(key)} is healthy. No action needed.")
+
+    def section_health_info(self, section_id):
+        return health_module.section_health(
+            self.monitor.db, section_id,
+            interval_seconds=int(self.preferences.get("check_interval_seconds", 30)),
+            monitoring_active=self.monitor.active,
+            session_state=self.provider.session,
+            online=self.connectivity.is_online,
+        )
+
+    def refresh_section_health(self):
+        watched = self.monitor.watched()
+        healths = []
+        rows = []
+        for key in watched:
+            info = self.section_health_info(key)
+            healths.append(info)
+            rows.append((key, (self.section_label(key), info["observed"] or "Unknown",
+                               display_time(info["last_ok"]) if info["last_ok"] else "Never",
+                               info["state"], info["action"])))
+        self.fill(self.section_health, rows)
+        self.network_button.config(text="Restore network" if self.connectivity.simulated_offline
+                                   else "Simulate network loss")
+        counts = health_module.summarize(healths)
+        return (f"Check session (sample data) · {self.provider.session}     |     "
+                f"Network · {self.connectivity.label()}     |     "
+                f"Current · {counts['Current']}   Stale · {counts['Stale']}   Failing · {counts['Failing']}")
+
     def run_check(self):
         self.monitor.check()
         if self.provider.session == "Expired":
             self.notice.config(text="Demo session expired. Reconnect, then start monitoring again.")
 
     def tick(self):
+        self.connectivity.check_async()
+        self.provider.offline = not self.connectivity.is_online
         if self.monitor.active:
             self.run_check()
         self.refresh()
@@ -1195,6 +1341,7 @@ class BeachWatch:
         self.health.config(text=f"Monitoring · {running}     |     Local database · Available     |     Watching · {len(watched)}\n"
                                 f"Last success · {display_time(latest_success[0]) if latest_success else 'None yet'}\n"
                                 f"Last failure · {display_time(latest_failure[0]) if latest_failure else 'None yet'}     |     Failed checks · {failures}\n"
+                                + self.refresh_section_health() + "\n"
                                 + self.notification_health_text())
         self.channel_label.config(text=self.notifier.channel_status(**self.channel_kwargs()))
         self._update_alarm_button()
@@ -1236,6 +1383,9 @@ class BeachWatch:
             self.monitor.reset()
             self.provider.session = "Disconnected"
             self.provider.staged.clear()
+            self.provider.offline = False
+            self.provider.failing.clear()
+            self.connectivity.simulated_offline = False
             for popup in self.popups:
                 if popup.winfo_exists():
                     popup.destroy()
