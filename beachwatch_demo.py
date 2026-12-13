@@ -1,6 +1,7 @@
 """Offline BeachWatch presentation demo. Run with Python 3 and Tkinter."""
 
 import argparse
+import os
 import queue
 import re
 import sqlite3
@@ -14,6 +15,8 @@ from tkinter import messagebox, ttk
 from auth_manager import AuthenticationError, MyCSULBAuth
 import notifications
 from notifications import NotificationDispatcher, alert_from_section
+# UC2 live checks (Samuel Garcia). SessionExpired is shared so Monitor catches both providers.
+from csulb_schedule import CsulbScheduleProvider, SessionExpired, subject_from_course
 
 
 @dataclass(frozen=True)
@@ -50,10 +53,6 @@ SECTIONS = {
 }
 
 
-class SessionExpired(Exception):
-    pass
-
-
 class DemoProvider:
     def __init__(self):
         self.session = "Disconnected"
@@ -63,6 +62,13 @@ class DemoProvider:
         if self.session != "Connected":
             raise SessionExpired("Demo session expired. Reconnect to resume checks.")
         return self.staged.get(section_id, SECTIONS[section_id].initial_status)
+
+
+def make_provider():
+    """UC2: live CSULB schedule by default; BEACHWATCH_DATA_SOURCE=demo keeps sample data."""
+    if os.environ.get("BEACHWATCH_DATA_SOURCE", "").strip().lower() == "demo":
+        return DemoProvider()
+    return CsulbScheduleProvider(lambda class_number: subject_from_course(SECTIONS[class_number].course))
 
 
 class Monitor:
@@ -121,6 +127,15 @@ class Monitor:
                     )
                 self.active = False
                 return
+            except Exception as error:
+                # UC2: a failed lookup (unreachable page, section not found) is recorded
+                # as a failed check and retried next time. It is never a status change.
+                with self.db:
+                    self.db.execute(
+                        "insert into checks (section, at, error) values (?, ?, ?)",
+                        (section_id, at, f"{type(error).__name__}: {error}"),
+                    )
+                continue
 
             with self.db:
                 self.db.execute(
@@ -1171,7 +1186,7 @@ class BeachWatch:
 def launch_dashboard(account_root, auth):
     """Launch the dashboard after restoring account preferences and cloud watchlist."""
     root = tk.Tk()
-    provider = DemoProvider()
+    provider = make_provider()
     user_id = (auth.user or {}).get("id", "local")
     safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", user_id)
     db_path = Path(__file__).with_name(f"beachwatch_{safe_id}.sqlite3")

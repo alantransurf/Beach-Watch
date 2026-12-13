@@ -7,7 +7,7 @@ private API endpoints, or fabricated seat statuses are used here.
 from __future__ import annotations
 
 from auth_manager import MyCSULBAuth
-from class_monitor import AvailabilityResult
+from csulb_schedule import AvailabilityResult
 
 
 class MyCSULBAvailabilityProvider:
