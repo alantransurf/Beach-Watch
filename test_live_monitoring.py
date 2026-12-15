@@ -58,6 +58,8 @@ class ParserTests(unittest.TestCase):
     def test_subject_file_names(self):
         self.assertEqual(subject_file_name("CECS"), "CECS")
         self.assertEqual(subject_file_name("C E"), "CzE")
+        self.assertEqual(subject_file_name("A/ST"), "AxST")
+        self.assertEqual(subject_file_name("R/ST"), "RxST")
         self.assertTrue(subject_url("C E").endswith("/Spring_2027/By_Subject/CzE.html"))
         self.assertEqual(subject_from_course("CECS 323"), "CECS")
         self.assertEqual(subject_from_course("C E 205"), "C E")

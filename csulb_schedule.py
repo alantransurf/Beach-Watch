@@ -57,11 +57,12 @@ class AvailabilityResult:
 
 
 def subject_file_name(subject: str) -> str:
-    """CSULB file names replace spaces with 'z', for example 'C E' -> 'CzE'."""
+    """CSULB file names replace spaces with 'z' and slashes with 'x',
+    for example 'C E' -> 'CzE' and 'A/ST' -> 'AxST'."""
     cleaned = " ".join(subject.strip().upper().split())
-    if not cleaned or not re.fullmatch(r"[A-Z ]+", cleaned):
+    if not cleaned or not re.fullmatch(r"[A-Z /]+", cleaned):
         raise MonitoringError(f"Unsupported subject code: {subject!r}")
-    return cleaned.replace(" ", "z")
+    return cleaned.replace(" ", "z").replace("/", "x")
 
 
 def subject_url(subject: str, term: str = DEFAULT_TERM) -> str:
