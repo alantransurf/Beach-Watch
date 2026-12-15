@@ -5,6 +5,7 @@ export, or manipulate passwords, MFA codes, cookies, or authentication tokens.
 """
 from __future__ import annotations
 
+import json
 import os
 import time
 from pathlib import Path
@@ -20,6 +21,11 @@ DEFAULT_STUDENT_CENTER_URL = (
     "&ENRL_REQUEST_ID=&INSTITUTION=LBCMP&STRM=2272"
 )
 DEFAULT_PROFILE = Path.home() / ".beachwatch" / "mycsulb_chromium_profile"
+# Saved MyCSULB session (cookies + local storage) so checks keep running after the
+# login window closes and across restarts. Lives in the user's home folder, never in git.
+DEFAULT_SESSION_FILE = Path.home() / ".beachwatch" / "mycsulb_session.json"
+# Reload the Enrollment Cart this often so CSULB does not time the session out for inactivity.
+KEEP_ALIVE_SECONDS = 5 * 60
 STUDENT_CENTER_HOST = "cmsweb.cms.csulb.edu"
 STUDENT_CENTER_MARKER = "SSR_SSENRL_CART"
 
@@ -33,12 +39,19 @@ class MyCSULBAuth:
         self,
         start_url: Optional[str] = None,
         profile_dir: Path = DEFAULT_PROFILE,
+        session_file: Path = DEFAULT_SESSION_FILE,
+        keep_alive_seconds: float = KEEP_ALIVE_SECONDS,
     ) -> None:
         self.start_url = start_url or os.getenv("MYCSULB_URL", DEFAULT_STUDENT_CENTER_URL)
         self.profile_dir = Path(profile_dir).expanduser()
+        self.session_file = Path(session_file).expanduser()
+        self.keep_alive_seconds = keep_alive_seconds
         self._playwright: Optional[Playwright] = None
+        self._browser = None  # headless browser that holds the saved session
         self.context: Optional[BrowserContext] = None
         self.page: Optional[Page] = None
+        self.headless = False
+        self._last_keep_alive = 0.0
 
     @staticmethod
     def _is_open(page: Page) -> bool:
@@ -160,6 +173,29 @@ class MyCSULBAuth:
         except Exception:
             # Leave any partially opened browser available for diagnosis.
             raise
+
+    def login_progress(self) -> str:
+        """For the visible login window: 'ready' (Enrollment Cart verified), 'loading' (sign-in
+        finished and the cart URL is opening), 'waiting' (still signing in) or 'closed'.
+
+        Checks the URL first so pages on the Microsoft sign-in are not inspected further.
+        """
+        pages = self._open_pages()
+        if not pages:
+            return "closed"
+        self.login_urls = [self._safe_url(page) for page in pages]  # query removed (may hold SAML data)
+        loading = False
+        for candidate in pages:
+            try:
+                url = candidate.url.lower()
+            except Exception:
+                continue
+            if STUDENT_CENTER_HOST in url and "ssr_ssenrl_cart" in url:
+                if self._is_enrollment_cart(candidate):
+                    self.page = candidate
+                    return "ready"
+                loading = True
+        return "loading" if loading else "waiting"
 
     def verify_enrollment_cart(self) -> Page:
         """Verify the currently open tab after the user finishes CSULB login."""
@@ -426,14 +462,119 @@ class MyCSULBAuth:
             print("Could not minimize Chromium:", type(exc).__name__)
             return False
 
-    def close(self) -> None:
-        """Explicitly close the persistent browser when the user chooses."""
+    # ------------------------------------------------------------ saved session
+    def has_saved_session(self) -> bool:
+        return self.session_file.is_file()
+
+    def _save_session(self) -> None:
+        """Save cookies/local storage of the verified session (no passwords are involved)."""
+        if self.context is None:
+            return
+        try:
+            user_agent = self.page.evaluate("navigator.userAgent") if self.page else ""
+        except Exception:
+            user_agent = ""
+        data = {"user_agent": user_agent.replace("HeadlessChrome", "Chrome"),
+                "storage_state": self.context.storage_state(),
+                "saved_at": time.time()}
+        self.session_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.session_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, self.session_file)
+
+    def forget_saved_session(self) -> None:
+        try:
+            self.session_file.unlink()
+        except FileNotFoundError:
+            pass
+
+    def _open_headless_from_file(self) -> bool:
+        """Open the saved session in a headless browser and verify the Enrollment Cart."""
+        try:
+            data = json.loads(self.session_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if self._playwright is None:
+            self._playwright = sync_playwright().start()
+        self._browser = self._playwright.chromium.launch(headless=True)
+        options = {"storage_state": data.get("storage_state") or {}}
+        if data.get("user_agent"):
+            options["user_agent"] = data["user_agent"]
+        self.context = self._browser.new_context(**options)
+        self.page = self.context.new_page()
+        self.headless = True
+        try:
+            self.page.goto(self.start_url, wait_until="domcontentloaded", timeout=60000)
+        except Exception:
+            return False
+        if not self._is_enrollment_cart(self.page):
+            return False
+        self._last_keep_alive = time.monotonic()
+        return True
+
+    def run_in_background(self) -> None:
+        """After a verified visible login: save the session, close the window, keep it headless.
+
+        Raises AuthenticationError if the saved session does not open the Enrollment Cart.
+        """
+        self.verify_enrollment_cart()
+        self._save_session()
+        self.close()
+        if not self._open_headless_from_file():
+            self.close()
+            raise AuthenticationError(
+                "Login worked, but the saved MyCSULB session could not open the Enrollment Cart "
+                "in the background. Connect MyCSULB again."
+            )
+        self._save_session()
+
+    def restore_saved_session(self) -> bool:
+        """Reconnect from the saved session without a window. False if there is none or it expired."""
+        if self.context is not None or not self.has_saved_session():
+            return False
+        try:
+            if self._open_headless_from_file():
+                self._save_session()
+                return True
+        except Exception:
+            pass
+        self.close()
+        self.forget_saved_session()  # expired or unreadable: the next connect needs a login
+        return False
+
+    def keep_alive(self, force: bool = False) -> None:
+        """Reload the Enrollment Cart now and then so CSULB keeps the background session."""
+        if not self.headless or self.page is None:
+            return
+        if not force and time.monotonic() - self._last_keep_alive < self.keep_alive_seconds:
+            return
+        self._last_keep_alive = time.monotonic()
+        try:
+            self.page.goto(self.start_url, wait_until="domcontentloaded", timeout=30000)
+        except Exception:
+            return  # network hiccup: keep the session; the next reload tries again
+        if self._is_enrollment_cart(self.page):
+            self._save_session()  # keep refreshed cookies for the next restart
+        else:
+            self.forget_saved_session()  # CSULB signed us out; is_connected() now reports it
+
+    def close(self, forget: bool = False) -> None:
+        """Close the browser. forget=True also deletes the saved session (Disconnect/sign-out)."""
+        if forget:
+            self.forget_saved_session()
         if self.context is not None:
             try:
                 self.context.close()
             except Exception:
                 pass
             self.context = None
+        if self._browser is not None:
+            try:
+                self._browser.close()
+            except Exception:
+                pass
+            self._browser = None
+        self.headless = False
         if self._playwright is not None:
             try:
                 self._playwright.stop()
