@@ -221,6 +221,8 @@ class BeachWatch:
         # Keep one UC1 browser owner alive for as long as the dashboard is open.
         self.mycsulb_auth = MyCSULBAuth()
         self.mycsulb_login_pending = False
+        self.resume_after_login = False
+        self.login_window_hidden = False
         # UC16 <- UC1: with live checks, the check session follows the real MyCSULB session.
         self.session_linked = isinstance(provider, CsulbScheduleProvider)
         self.mycsulb_was_connected = False
@@ -573,6 +575,7 @@ class BeachWatch:
         self.search()
         self.refresh()
         self.root.after(400, self.poll_deliveries)
+        self.root.after(300, self.restore_mycsulb)
         interval_ms = int(self.preferences.get("check_interval_seconds", 30)) * 1000
         self.root.after(max(1000, interval_ms), self.tick)
 
@@ -881,7 +884,7 @@ class BeachWatch:
         if not messagebox.askyesno("Sign out", "Sign out of BeachWatch?", parent=self.root):
             return
         self.notifier.alarm.shutdown()
-        self.mycsulb_auth.close()
+        self.mycsulb_auth.close(forget=True)
         if self.auth:
             self.auth.sign_out()
         self.root.destroy()
@@ -894,56 +897,93 @@ class BeachWatch:
                 callback()
 
     def toggle_mycsulb(self):
-        """Open CSULB, then verify and hide that same Chromium window on the second click."""
+        """Connect: open the CSULB login, which finishes by itself. Disconnect or cancel otherwise."""
         if self.mycsulb_auth.is_connected():
-            self.mycsulb_auth.close()
+            self.mycsulb_auth.close(forget=True)
             self.mycsulb_login_pending = False
             self.mycsulb_was_connected = False  # the user disconnected on purpose; not an expiry
-            self.notice.config(text="MyCSULB disconnected. The browser session was closed.")
+            self.notice.config(text="MyCSULB disconnected. The saved session was removed from this computer.")
             self.refresh()
             return
 
-        if self.mycsulb_auth.context is None:
-            try:
-                self.mycsulb_auth.open_for_login()
-                self.mycsulb_login_pending = True
-                self.account.config(text="Click After Login Into MyCSULB", state="normal")
-                self.notice.config(
-                    text="Complete your CSULB/Microsoft login in the Chromium window. "
-                         "When the Enrollment Cart page is visible, return here and click "
-                         "'Click After Login Into MyCSULB'."
-                )
-            except Exception as error:
-                self.mycsulb_login_pending = False
-                self.notice.config(text=f"Could not open MyCSULB ({type(error).__name__}): {error}")
-                messagebox.showerror(
-                    "MyCSULB connection error",
-                    f"{type(error).__name__}: {error}",
-                    parent=self.root,
-                )
-                self.refresh()
+        if self.mycsulb_login_pending and self.mycsulb_auth.context is not None:
+            self.cancel_mycsulb_login("MyCSULB login cancelled.")
             return
 
-        # Second click: verify the target page and hide (do not close) the same browser.
+        if self.mycsulb_auth.context is not None:
+            # A background session that expired: start over with a fresh login.
+            self.mycsulb_auth.close(forget=True)
+
         try:
-            self.mycsulb_auth.verify_enrollment_cart()
-            if not self.mycsulb_auth.hide_window():
-                raise AuthenticationError(
-                    "The Enrollment Cart page was verified, but BeachWatch could not hide "
-                    "the Chromium window. The browser remains open; check that this is running "
-                    "on Windows and that the Chromium window belongs to this BeachWatch session."
-                )
+            self.mycsulb_auth.open_for_login()
+            self.mycsulb_login_pending = True
+            self.notice.config(
+                text="Sign in with your CSULB/Microsoft account in the Chromium window. BeachWatch "
+                     "connects by itself as soon as the Enrollment Cart opens."
+            )
+            self.login_window_hidden = False
+            self.root.after(750, self.poll_mycsulb_login)
+        except Exception as error:
+            self.mycsulb_login_pending = False
+            self.mycsulb_auth.close()
+            self.notice.config(text=f"Could not open MyCSULB ({type(error).__name__}): {error}")
+            messagebox.showerror(
+                "MyCSULB connection error",
+                f"{type(error).__name__}: {error}",
+                parent=self.root,
+            )
+        self.refresh()
+
+    def cancel_mycsulb_login(self, message):
+        self.mycsulb_auth.close()
+        self.mycsulb_login_pending = False
+        self.resume_after_login = False
+        self.notice.config(text=message)
+        self.refresh()
+
+    def poll_mycsulb_login(self):
+        """UC1: watch the login window and finish the connection once the Enrollment Cart opens."""
+        if not self.mycsulb_login_pending or self.mycsulb_auth.context is None:
+            return
+        started = time.monotonic()
+        state = self.mycsulb_auth.login_progress()
+        trace = (state, tuple(getattr(self.mycsulb_auth, "login_urls", ()) or ()))
+        if trace != getattr(self, "_login_trace", None):
+            self._login_trace = trace
+            print(f"[MyCSULB login] {datetime.now().strftime('%H:%M:%S.%f')[:-3]} {state} "
+                  f"(check {time.monotonic() - started:.2f}s) {' | '.join(trace[1])}", flush=True)
+        if state == "closed":
+            self.cancel_mycsulb_login("The MyCSULB login window was closed before sign-in finished. "
+                                      "Click Connect to MyCSULB to try again.")
+            return
+        if state == "loading" and not self.login_window_hidden:
+            # Sign-in is done: get the window out of the way while the cart finishes loading.
+            self.login_window_hidden = bool(self.mycsulb_auth.hide_window())
+            self.notice.config(text="Signed in to MyCSULB. Finishing the connection…")
+        if state != "ready":
+            self.root.after(750, self.poll_mycsulb_login)
+            return
+        try:
+            began = time.monotonic()
+            self.mycsulb_auth.run_in_background()
+            print(f"[MyCSULB login] {datetime.now().strftime('%H:%M:%S.%f')[:-3]} background session ready "
+                  f"in {time.monotonic() - began:.2f}s", flush=True)
             self.mycsulb_login_pending = False
             self.notice.config(
-                text="MyCSULB connected. The Chromium window is hidden and its live session "
-                     "remains running for later use."
+                text="MyCSULB connected. The login window closed and the session runs in the "
+                     "background, so it also reconnects the next time you open BeachWatch."
             )
-        except AuthenticationError as error:
-            self.notice.config(text=f"MyCSULB verification/hide failed: {error}")
-            messagebox.showwarning("MyCSULB not ready", str(error), parent=self.root)
+            self.sync_mycsulb_session()
+            if self.resume_after_login and self.monitor.watched() and self.provider.session == "Connected":
+                self.monitor.active = True
+                self.run_check()
+                self.notice.config(text="MyCSULB reconnected. Monitoring resumed and a check ran.")
+            self.resume_after_login = False
         except Exception as error:
+            self.mycsulb_login_pending = False
+            self.mycsulb_auth.close()
             self.notice.config(text=f"MyCSULB connection error: {error}")
-            messagebox.showerror("MyCSULB connection error", str(error), parent=self.root)
+            messagebox.showwarning("MyCSULB not ready", str(error), parent=self.root)
         self.refresh()
 
     def toggle_monitor(self):
@@ -1114,13 +1154,27 @@ class BeachWatch:
 
     def expire_session(self):
         if self.session_linked and self.mycsulb_auth.is_connected():
-            # UC16 <- UC1: close the real browser session; the next sync reports it as expired.
-            self.mycsulb_auth.close()
+            # UC16 <- UC1: end the real session; the next sync reports it as expired.
+            self.mycsulb_auth.close(forget=True)
             self.sync_mycsulb_session()
             self.refresh()
             return
         self.provider.session = "Expired"
         self.run_check()
+        self.refresh()
+
+    def restore_mycsulb(self):
+        """UC1: reconnect from the session saved at the last login, without a window."""
+        if not self.session_linked or self.mycsulb_auth.context is not None:
+            return
+        if self.mycsulb_auth.has_saved_session() is not True:
+            return
+        self.notice.config(text="Reconnecting MyCSULB from your saved session…")
+        self.root.update_idletasks()
+        if self.mycsulb_auth.restore_saved_session():
+            self.notice.config(text="MyCSULB reconnected from your saved session. No login window needed.")
+        else:
+            self.notice.config(text="Your saved MyCSULB session expired. Click Connect to MyCSULB to sign in again.")
         self.refresh()
 
     # ----- UC16 -----
@@ -1153,9 +1207,11 @@ class BeachWatch:
     def reconnect_session(self):
         if self.session_linked:
             if not self.mycsulb_auth.is_connected():
+                self.resume_after_login = True
                 self.toggle_mycsulb()
-                self.notice.config(text="Sign in to MyCSULB in the Chromium window, then click "
-                                        "'Click After Login Into MyCSULB'. Monitoring resumes after that.")
+                if self.mycsulb_login_pending:
+                    self.notice.config(text="Sign in to MyCSULB in the Chromium window. BeachWatch "
+                                            "reconnects and resumes monitoring by itself after that.")
                 return
             self.sync_mycsulb_session()
         self.provider.session = "Connected"
@@ -1269,6 +1325,8 @@ class BeachWatch:
 
     def tick(self):
         self.connectivity.check_async()
+        if self.session_linked:
+            self.mycsulb_auth.keep_alive()
         self.sync_mycsulb_session()
         self.provider.offline = not self.connectivity.is_online
         if self.monitor.active:
@@ -1450,7 +1508,7 @@ class BeachWatch:
             button_label = "Disconnect MyCSULB"
         elif self.mycsulb_login_pending and self.mycsulb_auth.context is not None:
             session_label = "MyCSULB · Login in progress"
-            button_label = "Click After Login Into MyCSULB"
+            button_label = "Cancel MyCSULB login"
         else:
             session_label = "MyCSULB Enrollment Cart · Disconnected"
             button_label = "Connect to MyCSULB"

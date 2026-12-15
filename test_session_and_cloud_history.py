@@ -28,9 +28,15 @@ class FakeMyCSULB:
     def is_connected(self):
         return self.connected
 
-    def close(self):
+    def close(self, forget=False):
         self.connected = False
         self.context = None
+
+    def keep_alive(self, force=False):
+        pass
+
+    def has_saved_session(self):
+        return False
 
 
 class FakeAccount:
